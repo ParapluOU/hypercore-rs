@@ -2239,8 +2239,12 @@ record, and dials by key land on the wrong one.
   every `announce_every_ticks` as a keepalive. The parameter's meaning changed: `0` disables the
   keepalive, not the advert on change. Rooms that go are forgotten, so a room re-joined under the
   same id is not thought to have advertised already.
-- `driver_tests`: seven tests of the cadence with a recording transport, and `Driver::transport`
-  to read it back.
+- `driver_tests`: eight tests of the cadence with a recording transport, and `Driver::transport`
+  to read it back. `tests/cadence.rs`: two drivers on a wire with the keepalive at a million
+  ticks — a late joiner converges, and so does an edit after it arrived. Removing the greeting
+  fails the first of those, which is what makes it worth having.
+- The greeting memory is bounded (`GREETED_AT_MOST`): it is grown by remote input, so it is not
+  allowed to grow for ever.
 
 **Lessons**
 - Three existing tests indexed into `on_inbound`'s outbounds by position (`blocks[0]`, `want[0]`,

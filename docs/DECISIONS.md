@@ -1285,6 +1285,12 @@ milliseconds, and every room then re-advertised its unchanged head several times
 whether anyone had joined or anything had happened. Answering the hello puts the cost where the
 event is: a join costs one advert per peer that hears it, and a quiet room costs nothing.
 
+Who has been greeted is remembered up to 4096 peers per room and then forgotten wholesale: the
+set is grown by whatever connects — a relay sees every browser that ever reloads — and a peer id
+in a frame is the sender's own claim, so it must not be somewhere a stranger can make a room keep
+memory for ever. Forgetting costs one advert per peer that speaks again, which is the frame this
+answers with anyway.
+
 **Limits:** the keepalive is still what recovers a peer whose sync stalled without either side
 seeing a new frame, so it cannot be set to zero in a lossy deployment. A peer whose first frame
 is a `Want` (it learned our head from someone else) is greeted needlessly, which is one small

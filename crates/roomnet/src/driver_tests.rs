@@ -212,3 +212,30 @@ fn a_hello_from_a_room_with_nothing_in_it_is_still_answered() {
         "an empty room answers with its own zero-length Have, which is what registers it: {answer:?}"
     );
 }
+
+#[test]
+fn remembering_who_was_greeted_is_bounded() {
+    let mut server = server();
+    let room = server.host(ROOM).expect("the room opens");
+    room.local_append(&put(b"k", b"v")).expect("the append holds");
+
+    // Far more strangers than the room will remember. Each is greeted once; what
+    // is asserted is that the room does not grow a record per stranger for ever.
+    let mut greetings = 0;
+    for n in 0..6000u32 {
+        let mut peer: PeerId = [0; 32];
+        peer[..4].copy_from_slice(&n.to_be_bytes());
+        let answer = room
+            .on_inbound(peer, SyncMessage::Have { writer: [0; 32], length: 0 })
+            .expect("the hello is handled");
+        if answer.iter().any(|out| out.to == Fanout::Peer(peer)) {
+            greetings += 1;
+        }
+    }
+    assert_eq!(greetings, 6000, "every stranger is greeted");
+    assert!(
+        room.greeted_len() <= 4096,
+        "but the room remembers at most its bound, not one record per stranger: {}",
+        room.greeted_len()
+    );
+}

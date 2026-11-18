@@ -111,6 +111,11 @@ fn store_open<E: core::fmt::Debug, SE>(e: E) -> Error<SE> {
     Error::StoreOpen(format!("{e:?}"))
 }
 
+/// How many peers a room remembers having greeted before it forgets them all.
+/// Bounded because the set is grown by whatever connects and a peer id is the
+/// sender's own claim (see [`Room::on_inbound`]).
+const GREETED_AT_MOST: usize = 4096;
+
 /// A single room: an autobase-ordered multiwriter log with rolling projections.
 pub struct Room<F: StoreFactory, P: Projection> {
     local_key: WriterKey,
@@ -402,6 +407,13 @@ where
     ///
     /// It terminates: our answer is this peer's first frame *from us* only if it
     /// has not heard from us before, so an exchange is at most two rounds.
+    ///
+    /// Who has been greeted is remembered up to [`GREETED_AT_MOST`] peers and then
+    /// forgotten wholesale. The set is grown by whatever connects — a relay sees
+    /// every browser that ever reloads — and a peer id in a frame is the sender's
+    /// own claim, so it must not be a place a stranger can make the room keep
+    /// memory for ever. Forgetting costs one advert per peer that speaks again,
+    /// which is the same frame this answers with anyway.
     pub fn on_inbound(
         &mut self,
         from: PeerId,
@@ -410,6 +422,10 @@ where
         let mut out = Vec::new();
         if self.greeted.insert(from) {
             out.extend(self.adverts(Fanout::Peer(from)));
+            if self.greeted.len() > GREETED_AT_MOST {
+                self.greeted.clear();
+                self.greeted.insert(from);
+            }
         }
         match msg {
             SyncMessage::Head { writer, head } => {
@@ -600,6 +616,13 @@ where
     /// addressed by anyone.
     pub fn announce(&self) -> Vec<Outbound> {
         self.adverts(Fanout::Gossip)
+    }
+
+    /// How many peers this room currently remembers having greeted. For the test
+    /// that the memory is bounded; nothing else needs it.
+    #[cfg(test)]
+    pub(crate) fn greeted_len(&self) -> usize {
+        self.greeted.len()
     }
 
     /// The same advert, addressed to one peer: the answer to that peer's hello.
