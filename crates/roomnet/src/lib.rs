@@ -77,4 +77,6 @@ pub use ws::WsTransport;
 pub use ws::{PresenceEvent, PresenceHub, WsServerTransport};
 
 #[cfg(test)]
+mod driver_tests;
+#[cfg(test)]
 mod tests;

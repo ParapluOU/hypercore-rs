@@ -2230,6 +2230,27 @@ record, and dials by key land on the wrong one.
   wants effects must apply the same `Authority`. A delta that says "took effect here" would spare
   it that.
 
+## roomnet: a hello is answered, so the cadence need not shout (ADR-0057)
+
+**Did**
+- `Room::on_inbound` answers a peer's first frame with an advert addressed to it
+  (`announce_to`, `advert`, `adverts`; `Fanout` is now `Copy`/`Eq`).
+- `Driver::tick` step (c) advertises a room when its advert *changes*, and otherwise at most
+  every `announce_every_ticks` as a keepalive. The parameter's meaning changed: `0` disables the
+  keepalive, not the advert on change. Rooms that go are forgotten, so a room re-joined under the
+  same id is not thought to have advertised already.
+- `driver_tests`: seven tests of the cadence with a recording transport, and `Driver::transport`
+  to read it back.
+
+**Lessons**
+- Three existing tests indexed into `on_inbound`'s outbounds by position (`blocks[0]`, `want[0]`,
+  `wants.len() == 1`). A first contact now also greets, so they select by kind instead. A test
+  that means "it asks for the suffix" should say that, not "it sends exactly one thing".
+
+**Next**
+- Noticing that a peer has gone (presence covers liveness, the advert does not).
+- Whether a `Want` as a first frame should be greeted at all.
+
 ## roomnet: admission on the WebSocket server (ADR-0056)
 
 **Did**

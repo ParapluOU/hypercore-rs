@@ -1258,3 +1258,41 @@ covers the WebSocket server only.
 WebSocket, a refused client gets no connection, a reader's block never reaches the driver while
 its `Have` does and it still hears the room, and a room a connection may not enter neither takes
 its frames, is seen, nor tells it anything.
+
+## ADR-0057 — roomnet: a hello is answered, so the cadence need not shout
+
+**Status:** adopted. Upstream re-advertises on a timer; this replaces the timer as the means of
+convergence and keeps it only as a safety net.
+
+**What:** two changes to how a room's advert is sent.
+
+`Room::on_inbound` answers a peer's **first** frame with an advert addressed to that peer
+(`announce_to`, `Fanout::Peer`). It terminates: our answer is a first frame from us only if that
+peer has not heard from us before, so an exchange settles in at most two rounds.
+
+`Driver::tick` step (c) no longer advertises every room every `announce_every_ticks` ticks. It
+advertises a room as soon as **what the room would advertise changes** (`Room::advert`, compared
+with what was last said), and otherwise at most once every `announce_every_ticks` ticks as a
+keepalive. `0` now disables the keepalive, not the advert on change. A room that has never
+advertised says hello at once — on a connection-oriented transport that first frame is what
+registers it with the relay.
+
+**Why:** the periodic shout was load-bearing, and that is why it had to be fast. A joiner's own
+hello asks nothing of anyone — a zero-length `Have` is a no-op for every receiver, since
+`0 > writer_len` is never true — so a peer that connected after an edit could learn what a room
+held *only* from the next re-advert. Consumers therefore set the cadence to a few hundred
+milliseconds, and every room then re-advertised its unchanged head several times a second
+whether anyone had joined or anything had happened. Answering the hello puts the cost where the
+event is: a join costs one advert per peer that hears it, and a quiet room costs nothing.
+
+**Limits:** the keepalive is still what recovers a peer whose sync stalled without either side
+seeing a new frame, so it cannot be set to zero in a lossy deployment. A peer whose first frame
+is a `Want` (it learned our head from someone else) is greeted needlessly, which is one small
+frame. Nothing here makes a room notice that a peer has *gone*.
+
+**Validation:** a quiet room advertises once — its hello — over two hundred ticks and not once
+per cadence; an append is advertised on the very next tick; a room whose head has not moved
+repeats itself only for the keepalive; a keepalive of ten ticks over a hundred speaks about ten
+times; a keepalive of zero leaves the hello and the advert on change; a newcomer's hello is
+answered with what the room holds, addressed to it, and only its first frame is; and an empty
+room answers with its own zero-length `Have`.

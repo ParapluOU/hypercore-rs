@@ -9,12 +9,15 @@
 //! on this one driver — the only difference is the [`Transport`] they pass and how
 //! they schedule [`tick`](Driver::tick) + sink the returned deltas.
 
+use std::collections::BTreeMap;
+
 use autobase::WriterKey;
 
 use crate::projection::Projection;
 use crate::room::{Error, Finalized, Outbound, StoreErr};
 use crate::server::{RoomId, RoomServer};
 use crate::store::StoreFactory;
+use crate::sync::SyncMessage;
 use crate::transport::{Inbound, Transport};
 
 /// The reusable, runtime-agnostic room-driving core. See the module docs.
@@ -23,6 +26,11 @@ pub struct Driver<F: StoreFactory, P: Projection, T: Transport> {
     transport: T,
     announce_every_ticks: u64,
     tick: u64,
+    /// What each room last advertised, so an advert that would say exactly what
+    /// the last one said is not sent again (step (c) of [`tick`](Self::tick)).
+    said: BTreeMap<RoomId, Vec<SyncMessage>>,
+    /// The tick each room last advertised on, for the keepalive.
+    said_on: BTreeMap<RoomId, u64>,
 }
 
 impl<F, P, T> Driver<F, P, T>
@@ -33,10 +41,23 @@ where
     P: Projection + Clone,
     T: Transport,
 {
-    /// Wrap a [`RoomServer`] and a [`Transport`], re-advertising every room's head
-    /// every `announce_every_ticks` ticks (0 disables periodic re-announce).
+    /// Wrap a [`RoomServer`] and a [`Transport`]. A room is re-advertised as soon
+    /// as what it would advertise **changes**, and otherwise at most once every
+    /// `announce_every_ticks` ticks as a keepalive (0 disables the keepalive, not
+    /// the advert on change).
+    ///
+    /// This is a change of meaning: `announce_every_ticks` used to be how often
+    /// every room shouted its head regardless of whether anything had happened.
+    /// See the ADR "A hello is answered" in `docs/DECISIONS.md`.
     pub fn new(server: RoomServer<F, P>, transport: T, announce_every_ticks: u64) -> Self {
-        Self { server, transport, announce_every_ticks, tick: 0 }
+        Self {
+            server,
+            transport,
+            announce_every_ticks,
+            tick: 0,
+            said: BTreeMap::new(),
+            said_on: BTreeMap::new(),
+        }
     }
 
     /// The owned room server (read-only).
@@ -47,6 +68,11 @@ where
     /// The owned room server (mutable) — e.g. to read a snapshot or evict rooms.
     pub fn server_mut(&mut self) -> &mut RoomServer<F, P> {
         &mut self.server
+    }
+
+    /// The owned transport (read-only) — e.g. to read what it has sent.
+    pub fn transport(&self) -> &T {
+        &self.transport
     }
 
     /// The owned transport (mutable) — e.g. to record peers on the concrete impl.
@@ -141,14 +167,34 @@ where
             }
         }
 
-        // (c) Periodic head re-advertise so peers that connected after an edit (or
-        //     whose sync stalled) converge.
-        if self.announce_every_ticks != 0 && self.tick % self.announce_every_ticks == 0 {
-            let ids: Vec<RoomId> = self.server.rooms().map(|(id, _)| *id).collect();
-            for id in ids {
-                self.announce(id);
+        // (c) Re-advertise a room whose advert has *changed*, and otherwise at most
+        //     every `announce_every_ticks` as a keepalive for a peer whose sync
+        //     stalled. A peer that has only just connected does not wait for this:
+        //     its hello is answered (`Room::on_inbound`).
+        let ids: Vec<RoomId> = self.server.rooms().map(|(id, _)| *id).collect();
+        for id in &ids {
+            let Some(room) = self.server.get(*id) else { continue };
+            let advert = room.advert();
+            let changed = self.said.get(id) != Some(&advert);
+            let due = self.announce_every_ticks != 0
+                && match self.said_on.get(id) {
+                    Some(then) => self.tick.wrapping_sub(*then) >= self.announce_every_ticks,
+                    // A room that has never advertised says hello at once: on a
+                    // connection-oriented transport that first frame is what
+                    // registers us with the relay.
+                    None => true,
+                };
+            if changed || due {
+                self.said.insert(*id, advert);
+                self.said_on.insert(*id, self.tick);
+                self.announce(*id);
             }
         }
+        // A room that is gone says nothing, and must not be remembered as having
+        // said it — otherwise a room re-joined under the same id would be thought
+        // to have already advertised what it holds now.
+        self.said.retain(|id, _| ids.contains(id));
+        self.said_on.retain(|id, _| ids.contains(id));
         self.tick = self.tick.wrapping_add(1);
 
         // (d) Drain newly-finalized deltas per room for the caller to sink.

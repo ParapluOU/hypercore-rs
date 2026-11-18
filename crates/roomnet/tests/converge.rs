@@ -153,7 +153,13 @@ fn replica_enforces_in_order_delivery_and_recovers() {
     ra.local_append(&put(b"k", b"v1")).unwrap();
 
     // Ask A to serve both of its blocks (as it would answer a Want).
-    let blocks = ra.on_inbound(bk, SyncMessage::Want { writer: ak, start: 0, end: 2 }).unwrap();
+    // First contact is also greeted with an advert addressed to B, so the blocks
+    // are selected by kind rather than by position.
+    let served = ra.on_inbound(bk, SyncMessage::Want { writer: ak, start: 0, end: 2 }).unwrap();
+    let blocks: Vec<_> = served
+        .iter()
+        .filter(|out| matches!(out.msg, SyncMessage::Block { .. }))
+        .collect();
     assert_eq!(blocks.len(), 2, "A serves both blocks");
     let m0 = blocks[0].msg.clone();
     let m1 = blocks[1].msg.clone();

@@ -1,0 +1,214 @@
+//! Unit tests for the driver's advert cadence (step (c) of [`Driver::tick`]).
+//!
+//! What is asserted here is the shape of the gossip a quiet room produces. Before
+//! the advert became conditional, every room shouted its head every
+//! `announce_every_ticks` ticks whether or not anything had happened, and a joiner
+//! depended on that shout to converge. These tests pin both halves of the change:
+//! a quiet room is quiet, and a hello is answered.
+
+use crate::driver::Driver;
+use crate::config::ServerConfig;
+use crate::room::{Fanout, Outbound, PeerId};
+use crate::server::{RoomId, RoomServer};
+use crate::store::MemStoreFactory;
+use crate::sync::SyncMessage;
+use crate::testkit::{put, KvProjection};
+use crate::transport::{Inbound, Transport};
+
+
+/// A transport that keeps what it was asked to send and hands back what it is
+/// told to deliver. No sockets, no clock.
+#[derive(Default)]
+struct Recorder {
+    sent: Vec<(RoomId, Outbound)>,
+    inbox: Vec<Inbound>,
+}
+
+impl Recorder {
+    /// The adverts sent for `room`: a `Head` or a `Have`, as `announce` emits.
+    fn adverts(&self, room: RoomId) -> Vec<&SyncMessage> {
+        self.sent
+            .iter()
+            .filter(|(id, out)| *id == room && out.to == Fanout::Gossip)
+            .map(|(_, out)| &out.msg)
+            .filter(|msg| matches!(msg, SyncMessage::Head { .. } | SyncMessage::Have { .. }))
+            .collect()
+    }
+}
+
+impl Transport for Recorder {
+    type Error = ();
+
+    fn dispatch(&mut self, room: RoomId, out: Outbound) -> Result<(), Self::Error> {
+        self.sent.push((room, out));
+        Ok(())
+    }
+
+    fn drain_inbound(&mut self) -> Vec<Inbound> {
+        core::mem::take(&mut self.inbox)
+    }
+}
+
+const ROOM: RoomId = [4; 32];
+
+fn server() -> RoomServer<MemStoreFactory, KvProjection> {
+    let cfg = ServerConfig {
+        identity_seed: [1; 32],
+        indexers: vec![],
+        replica_stale_after: None,
+    };
+    RoomServer::open(cfg, KvProjection::new(), |_room| MemStoreFactory)
+}
+
+fn one_room(keepalive: u64) -> Driver<MemStoreFactory, KvProjection, Recorder> {
+    let mut server = server();
+    server.host(ROOM).expect("the room opens");
+    Driver::new(server, Recorder::default(), keepalive)
+}
+
+#[test]
+fn a_room_says_hello_once_and_then_holds_its_tongue() {
+    // A long keepalive: nothing but the hello is due in this window.
+    let mut driver = one_room(1_000);
+    for _ in 0..200 {
+        driver.tick();
+    }
+    assert_eq!(
+        driver.transport().adverts(ROOM).len(),
+        1,
+        "a quiet room advertises once — its hello — not once every cadence"
+    );
+}
+
+#[test]
+fn an_advert_follows_a_change_at_once() {
+    let mut driver = one_room(1_000);
+    driver.tick();
+    let after_hello = driver.transport().adverts(ROOM).len();
+
+    driver
+        .server_mut()
+        .get_mut(ROOM)
+        .expect("the room is there")
+        .local_append(&put(b"k", b"v"))
+        .expect("the append holds");
+    driver.tick();
+
+    let adverts = driver.transport().adverts(ROOM);
+    assert_eq!(
+        adverts.len(),
+        after_hello + 1,
+        "an append is advertised on the very next tick, not at the next cadence"
+    );
+    assert!(
+        matches!(adverts.last(), Some(SyncMessage::Head { .. })),
+        "and what it advertises is the new head: {:?}",
+        adverts.last()
+    );
+}
+
+#[test]
+fn nothing_further_is_said_while_nothing_further_happens() {
+    let mut driver = one_room(1_000);
+    driver
+        .server_mut()
+        .get_mut(ROOM)
+        .expect("the room is there")
+        .local_append(&put(b"k", b"v"))
+        .expect("the append holds");
+    for _ in 0..100 {
+        driver.tick();
+    }
+    let settled = driver.transport().adverts(ROOM).len();
+    for _ in 0..100 {
+        driver.tick();
+    }
+    assert_eq!(
+        driver.transport().adverts(ROOM).len(),
+        settled,
+        "a room whose head has not moved repeats itself only for the keepalive"
+    );
+}
+
+#[test]
+fn the_keepalive_still_speaks_for_a_peer_whose_sync_stalled() {
+    let mut driver = one_room(10);
+    for _ in 0..100 {
+        driver.tick();
+    }
+    let said = driver.transport().adverts(ROOM).len();
+    assert!(
+        said >= 9 && said <= 11,
+        "a keepalive of ten ticks over a hundred ticks speaks about ten times, not once and not every tick: {said}"
+    );
+}
+
+#[test]
+fn a_keepalive_of_zero_leaves_only_the_advert_on_change() {
+    let mut driver = one_room(0);
+    for _ in 0..100 {
+        driver.tick();
+    }
+    assert_eq!(
+        driver.transport().adverts(ROOM).len(),
+        1,
+        "zero disables the keepalive; the hello that registers us with a relay stays"
+    );
+
+    driver
+        .server_mut()
+        .get_mut(ROOM)
+        .expect("the room is there")
+        .local_append(&put(b"k", b"v"))
+        .expect("the append holds");
+    driver.tick();
+    assert_eq!(
+        driver.transport().adverts(ROOM).len(),
+        2,
+        "and a change is still advertised with the keepalive off"
+    );
+}
+
+#[test]
+fn a_peers_hello_is_answered_once() {
+    let mut server = server();
+    let room = server.host(ROOM).expect("the room opens");
+    room.local_append(&put(b"k", b"v")).expect("the append holds");
+
+    let newcomer: PeerId = [9; 32];
+    let hello = SyncMessage::Have { writer: [0; 32], length: 0 };
+
+    let answer = room.on_inbound(newcomer, hello.clone()).expect("the hello is handled");
+    let addressed: Vec<_> = answer
+        .iter()
+        .filter(|out| out.to == Fanout::Peer(newcomer))
+        .map(|out| &out.msg)
+        .collect();
+    assert!(
+        addressed.iter().any(|msg| matches!(msg, SyncMessage::Head { .. })),
+        "a newcomer's hello is answered with what this room holds, addressed to it: {answer:?}"
+    );
+
+    let again = room.on_inbound(newcomer, hello).expect("the second frame is handled");
+    assert!(
+        !again.iter().any(|out| out.to == Fanout::Peer(newcomer)
+            && matches!(out.msg, SyncMessage::Head { .. })),
+        "and only its first frame is a hello — the answer is not repeated: {again:?}"
+    );
+}
+
+#[test]
+fn a_hello_from_a_room_with_nothing_in_it_is_still_answered() {
+    let mut server = server();
+    let room = server.host(ROOM).expect("the room opens");
+
+    let newcomer: PeerId = [8; 32];
+    let answer = room
+        .on_inbound(newcomer, SyncMessage::Have { writer: [0; 32], length: 0 })
+        .expect("the hello is handled");
+    assert!(
+        answer.iter().any(|out| out.to == Fanout::Peer(newcomer)
+            && matches!(out.msg, SyncMessage::Have { length: 0, .. })),
+        "an empty room answers with its own zero-length Have, which is what registers it: {answer:?}"
+    );
+}

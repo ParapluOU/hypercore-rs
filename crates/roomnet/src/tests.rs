@@ -292,6 +292,12 @@ fn rejoined_writer_recovers_its_authenticated_missing_suffix_before_appending() 
             },
         )
         .unwrap();
+    // A peer's first frame is greeted with an advert addressed to it, so what is
+    // asserted here is the `Want` among the outbounds, not how many there are.
+    let wants: Vec<_> = wants
+        .into_iter()
+        .filter(|out| matches!(out.msg, SyncMessage::Want { .. }))
+        .collect();
     assert_eq!(
         wants.len(),
         1,
@@ -382,7 +388,19 @@ fn own_feed_conflicting_prefix_never_promotes_or_reenables_writes() {
     let want = trusted
         .on_inbound(key, SyncMessage::Head { writer: key, head })
         .unwrap();
-    for block in conflict.on_inbound(key, want[0].msg.clone()).unwrap() {
+    let want = want
+        .iter()
+        .find(|out| matches!(out.msg, SyncMessage::Want { .. }))
+        .expect("the trusted room asks for the conflicting suffix");
+    // Only the blocks of the conflicting suffix are what must be refused; the
+    // greeting that first contact also produces is not a block.
+    let served = conflict.on_inbound(key, want.msg.clone()).unwrap();
+    let blocks: Vec<_> = served
+        .into_iter()
+        .filter(|out| matches!(out.msg, SyncMessage::Block { .. }))
+        .collect();
+    assert!(!blocks.is_empty(), "the conflicting room serves the suffix it was asked for");
+    for block in blocks {
         assert!(trusted.on_inbound(key, block.msg).is_err());
     }
     assert_eq!(trusted.snapshot_feeds().unwrap()[0].head, before[0].head);

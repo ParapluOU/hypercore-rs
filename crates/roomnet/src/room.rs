@@ -41,7 +41,7 @@ pub struct FeedSnapshot {
 }
 
 /// Where an [`Outbound`] message should be delivered.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fanout {
     /// Broadcast advert to all room peers (gossip).
     Gossip,
@@ -121,6 +121,11 @@ pub struct Room<F: StoreFactory, P: Projection> {
     own_recovery: Option<(SignedHead, BTreeMap<u64, Vec<u8>>)>,
     /// Verify-only replicas of every other writer we have seen.
     remotes: BTreeMap<WriterKey, Replica<Entry, EntryCodec, F::Store>>,
+    /// Every peer we have heard from in this room. A peer's *first* frame is its
+    /// hello, and is answered with an advert addressed to that peer, so a joiner
+    /// converges at once instead of waiting for the driver's cadence
+    /// ([`on_inbound`](Self::on_inbound)).
+    greeted: BTreeSet<PeerId>,
     factory: F,
 
     /// The causal DAG + quorum machine.
@@ -199,6 +204,7 @@ where
             local,
             own_recovery: None,
             remotes: BTreeMap::new(),
+            greeted: BTreeSet::new(),
             factory,
             lin,
             payloads: BTreeMap::new(),
@@ -386,12 +392,25 @@ where
     }
 
     /// Handle one inbound message from `from`. Returns any outbounds to send.
+    ///
+    /// The **first** frame from a peer is its hello, and is answered with an advert
+    /// addressed to it. Without that answer a joiner could only learn what this
+    /// room holds from a periodic re-advert — its own zero-length `Have` asks
+    /// nothing of anyone (`0 > writer_len` is never true) — which is why the
+    /// cadence had to be fast. The answer makes the cadence a safety net instead
+    /// of the means of convergence (ADR: "A hello is answered").
+    ///
+    /// It terminates: our answer is this peer's first frame *from us* only if it
+    /// has not heard from us before, so an exchange is at most two rounds.
     pub fn on_inbound(
         &mut self,
         from: PeerId,
         msg: SyncMessage,
     ) -> Result<Vec<Outbound>, Error<StoreErr<F>>> {
         let mut out = Vec::new();
+        if self.greeted.insert(from) {
+            out.extend(self.adverts(Fanout::Peer(from)));
+        }
         match msg {
             SyncMessage::Head { writer, head } => {
                 if writer == self.local_key {
@@ -580,6 +599,24 @@ where
     /// first frame) register us — a silent joiner would otherwise never be
     /// addressed by anyone.
     pub fn announce(&self) -> Vec<Outbound> {
+        self.adverts(Fanout::Gossip)
+    }
+
+    /// The same advert, addressed to one peer: the answer to that peer's hello.
+    pub fn announce_to(&self, peer: PeerId) -> Vec<Outbound> {
+        self.adverts(Fanout::Peer(peer))
+    }
+
+    /// What this room would advertise, with no fanout attached: what the driver
+    /// compares to decide whether anything is worth saying
+    /// ([`Driver::tick`](crate::Driver::tick) step (c)).
+    pub fn advert(&self) -> Vec<SyncMessage> {
+        self.adverts(Fanout::Gossip).into_iter().map(|out| out.msg).collect()
+    }
+
+    /// The advert itself; `announce`, `announce_to` and `advert` differ only in
+    /// where it goes.
+    fn adverts(&self, to: Fanout) -> Vec<Outbound> {
         let mut out = Vec::new();
         match self.local.head().cloned() {
             Some(head) => out.push(Outbound {
@@ -587,14 +624,14 @@ where
                     writer: self.local_key,
                     head,
                 },
-                to: Fanout::Gossip,
+                to,
             }),
             None => out.push(Outbound {
                 msg: SyncMessage::Have {
                     writer: self.local_key,
                     length: 0,
                 },
-                to: Fanout::Gossip,
+                to,
             }),
         }
         for (writer, rep) in &self.remotes {
@@ -607,7 +644,7 @@ where
                             writer: *writer,
                             length: head.length,
                         },
-                        to: Fanout::Gossip,
+                        to,
                     });
                 }
             }
