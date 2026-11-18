@@ -9,7 +9,7 @@
 //! on this one driver — the only difference is the [`Transport`] they pass and how
 //! they schedule [`tick`](Driver::tick) + sink the returned deltas.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use autobase::WriterKey;
 
@@ -192,9 +192,13 @@ where
         }
         // A room that is gone says nothing, and must not be remembered as having
         // said it — otherwise a room re-joined under the same id would be thought
-        // to have already advertised what it holds now.
-        self.said.retain(|id, _| ids.contains(id));
-        self.said_on.retain(|id, _| ids.contains(id));
+        // to have already advertised what it holds now. Pruned against a set, not
+        // the list: a host holding hundreds of rooms ticks this every tick.
+        if self.said.len() > ids.len() {
+            let live: BTreeSet<RoomId> = ids.iter().copied().collect();
+            self.said.retain(|id, _| live.contains(id));
+            self.said_on.retain(|id, _| live.contains(id));
+        }
         self.tick = self.tick.wrapping_add(1);
 
         // (d) Drain newly-finalized deltas per room for the caller to sink.
