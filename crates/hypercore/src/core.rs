@@ -656,10 +656,13 @@ impl<T, C: Codec<T>, S: Store> Hypercore<T, C, S> {
     /// The author's **secret key is never written** — it belongs to the caller's
     /// keyring, not the data store; `open` takes it back as a parameter.
     pub fn persist(&mut self) -> Result<(), Error<S::Error>> {
-        let tree = self.tree.serialize();
+        // The tree goes in pages, so this writes the handful of nodes an append
+        // touched rather than all ~2x length of them (ADR-0059). The presence map
+        // and the metadata are still written whole: a bitfield is one bit a block,
+        // some three orders of magnitude smaller than the tree it sat beside.
+        crate::tree_store::write(&mut self.store, &mut self.tree, KEY_TREE).map_err(Error::Storage)?;
         let presence = self.presence.serialize();
         let meta = self.encode_meta();
-        self.store.put(KEY_TREE, &tree).map_err(Error::Storage)?;
         self.store.put(KEY_PRESENCE, &presence).map_err(Error::Storage)?;
         self.store.put(KEY_META, &meta).map_err(Error::Storage)?;
         Ok(())
@@ -677,15 +680,21 @@ impl<T, C: Codec<T>, S: Store> Hypercore<T, C, S> {
         let public = author.public();
 
         let meta_bytes = store.get(KEY_META).map_err(Error::Storage)?;
-        let tree_bytes = store.get(KEY_TREE).map_err(Error::Storage)?;
         let presence_bytes = store.get(KEY_PRESENCE).map_err(Error::Storage)?;
-        let (Some(meta_bytes), Some(tree_bytes), Some(presence_bytes)) =
-            (meta_bytes, tree_bytes, presence_bytes)
-        else {
+        // A store written before paging keeps its tree as one blob; one written
+        // since keeps it in pages, and says so. Either opens (ADR-0059).
+        let paged = crate::tree_store::read(&store).map_err(Error::Storage)?;
+        let tree = match paged {
+            crate::tree_store::Stored::Tree(tree) => Some(tree),
+            crate::tree_store::Stored::Corrupt => return Err(Error::Corrupt),
+            crate::tree_store::Stored::NotPaged => match store.get(KEY_TREE).map_err(Error::Storage)? {
+                Some(bytes) => Some(MerkleTree::deserialize(&bytes).ok_or(Error::Corrupt)?),
+                None => None,
+            },
+        };
+        let (Some(meta_bytes), Some(tree), Some(presence_bytes)) = (meta_bytes, tree, presence_bytes) else {
             return Err(Error::NotPersisted);
         };
-
-        let tree = MerkleTree::deserialize(&tree_bytes).ok_or(Error::Corrupt)?;
         let presence = Bitfield::deserialize(&presence_bytes).ok_or(Error::Corrupt)?;
         let (fork, head, prologue) = Self::decode_meta(&meta_bytes).ok_or(Error::Corrupt)?;
 

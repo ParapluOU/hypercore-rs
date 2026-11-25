@@ -2310,3 +2310,36 @@ record, and dials by key land on the wrong one.
   one entry at a time writes O(length) bytes per entry. With the linearizer no longer quadratic
   this is the next thing in the way; upstream stores tree nodes by node index and writes the
   O(log n) that changed. It is a storage-format change and is not attempted here.
+
+## hypercore: the Merkle tree is persisted in pages (ADR-0059)
+
+**Did**
+- `merkle`: every mutation of `nodes` goes through `put_node`/`drop_node`, which record
+  `changed_nodes`/`dropped_nodes` until `forget_changes`; `node`, `all_nodes`, `highest_node`,
+  `has_changes` and `from_parts` are the API a persister needs. `deserialize` goes through
+  `from_parts`, so a tree loaded from a blob reports every node as changed and writes itself out.
+- `hypercore::tree_store`: the tree in pages of 64 node indices, one store key each, written only
+  where a node changed; a marker key announces the form and carries `length` and the page count.
+  `Hypercore::persist`/`open` and `Replica::persist`/`open` use it; an older store's blob is read
+  and replaced by pages on the next persist.
+- Tests (in `crates/hypercore/src/tests.rs`, where the private keys are): reopen node for node,
+  a truncate taking its pages with it, the old form opening and being upgraded, bytes per append
+  bounded, and a signed head verifying over a tree read back from pages. The existing tamper test
+  now flips a byte inside a page.
+- Measured in the crate's own test: one append-and-persist wrote 5,230 bytes at block 10 and
+  5,039 at block 999, where the whole tree at that point is 95,728 bytes.
+
+**Lessons**
+- The blob was being written by every append because durability-per-entry is what a consumer
+  wants; the cost was not in how often `persist` is called but in what it wrote. Look at the
+  bytes, not the call count.
+- **Where the time goes is not where the bytes go.** Paging cut the bytes per append by twenty
+  times and changed the wall-clock cost of appending to an in-memory store by nothing at all —
+  the backing store there is a map, and a 96 KB copy into it is microseconds. The quadratic
+  *time* a consumer sees was elsewhere. Measure the thing you are claiming to have improved,
+  and separately from the thing you were asked about.
+
+**Next**
+- Paging the presence bitfield, if a measurement ever asks for it (it is ~768 times smaller than
+  the tree it sat beside, so nothing asks today).
+- Retiring confirmed nodes from the autobase DAG (ADR-0058's `Next`), still open.

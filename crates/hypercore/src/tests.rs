@@ -2134,12 +2134,16 @@ fn open_rejects_tampered_metadata() {
     core.persist().unwrap();
     let mut store = core.store.clone();
 
-    // Flip a byte inside the last serialized tree node's hash: the tree still
-    // deserializes, but its root_hash no longer matches the signed head → Corrupt.
-    let mut tree = store.get(KEY_TREE).unwrap().unwrap();
-    let last = tree.len() - 1;
-    tree[last] ^= 0xff;
-    store.put(KEY_TREE, &tree).unwrap();
+    // Flip a byte inside the highest persisted tree node's hash: the page still
+    // decodes, but the tree's root_hash no longer matches the signed head →
+    // Corrupt. The tree is kept in pages by node index (ADR-0059), so the node to
+    // reach is in the page its index falls in.
+    let highest = core.tree.highest_node().unwrap();
+    let key = crate::tree_store::page_key(highest / crate::tree_store::NODES_PER_PAGE);
+    let mut page = store.get(key).unwrap().unwrap();
+    let last = page.len() - 1;
+    page[last] ^= 0xff;
+    store.put(key, &page).unwrap();
 
     assert!(matches!(
         Hypercore::<Vec<u8>, _, _>::open(author(74), Bytes, store),
@@ -2347,4 +2351,167 @@ fn recover_signed_suffix_preserves_prefix_and_rejects_tamper_forks_and_storage_f
     assert!(local.recover_signed_suffix(&before, &[]).is_err());
     local.append(&b"continue".to_vec()).unwrap();
     assert_eq!(local.len(), 4);
+}
+
+// ---------------------------------------------------------------------------------
+// The tree is persisted in pages (ADR-0059), and a storage format is exactly the
+// kind of change where "the other tests pass" is not enough on its own: a store
+// written before paging must still open, what comes back must be what went in —
+// node for node, across a truncate — and an append must write a bounded number of
+// bytes, which is the point of the change.
+// ---------------------------------------------------------------------------------
+
+/// A [`Store`] that counts what is written through it, so "an append writes O(1)"
+/// is an assertion and not a claim. Clones share the count and the bytes.
+#[derive(Clone, Default)]
+struct CountedStore {
+    inner: SharedStore,
+    bytes: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+impl Store for CountedStore {
+    type Error = std::convert::Infallible;
+    fn put(&mut self, key: u64, value: &[u8]) -> Result<(), Self::Error> {
+        self.bytes.set(self.bytes.get() + value.len() as u64);
+        self.inner.put(key, value)
+    }
+    fn get(&self, key: u64) -> Result<Option<Vec<u8>>, Self::Error> {
+        self.inner.get(key)
+    }
+    fn delete(&mut self, key: u64) -> Result<(), Self::Error> {
+        self.inner.delete(key)
+    }
+    fn len(&self) -> Result<u64, Self::Error> {
+        self.inner.len()
+    }
+}
+
+fn numbered(n: usize) -> Vec<u8> {
+    format!("block number {n}, with enough text in it to be worth storing").into_bytes()
+}
+
+/// Node for node, what a store gives back is what was in memory.
+fn same_tree(left: &merkle::MerkleTree, right: &merkle::MerkleTree) -> bool {
+    left.len() == right.len()
+        && left.root_hash() == right.root_hash()
+        && left.all_nodes().collect::<Vec<_>>() == right.all_nodes().collect::<Vec<_>>()
+}
+
+#[test]
+fn a_paged_tree_reopens_node_for_node() {
+    let store = SharedStore::default();
+    let mut core = Hypercore::<Vec<u8>, _, _>::new(author(111), Bytes, store.clone());
+    for n in 0..200 {
+        core.append(&numbered(n)).unwrap();
+        core.persist().unwrap(); // every append, as a room's writer persists
+    }
+    let reopened = Hypercore::<Vec<u8>, _, _>::open(author(111), Bytes, store).expect("the paged store opens");
+    assert!(same_tree(&core.tree, &reopened.tree), "the reopened tree differs from the one persisted");
+    assert_eq!(reopened.len(), 200);
+    assert_eq!(reopened.get(7).unwrap(), Some(numbered(7)), "a block still reads back");
+}
+
+#[test]
+fn a_truncate_takes_its_pages_with_it() {
+    let store = SharedStore::default();
+    let mut core = Hypercore::<Vec<u8>, _, _>::new(author(112), Bytes, store.clone());
+    for n in 0..200 {
+        core.append(&numbered(n)).unwrap();
+    }
+    core.persist().unwrap();
+    core.truncate(37).unwrap();
+    core.persist().unwrap();
+
+    let reopened = Hypercore::<Vec<u8>, _, _>::open(author(112), Bytes, store).expect("it opens after a truncate");
+    assert_eq!(reopened.len(), 37);
+    assert!(same_tree(&core.tree, &reopened.tree), "after a truncate the store still holds nodes the tree dropped");
+}
+
+/// The upgrade: a store in the old whole-blob form opens, and the next persist
+/// lays the pages down and takes the blob away — no migration to run.
+#[test]
+fn a_store_from_before_paging_opens_and_is_upgraded() {
+    let store = SharedStore::default();
+    let mut core = Hypercore::<Vec<u8>, _, _>::new(author(113), Bytes, store.clone());
+    for n in 0..120 {
+        core.append(&numbered(n)).unwrap();
+    }
+    core.persist().unwrap();
+
+    // Put the store back into the old form by hand: the tree as one blob, no
+    // pages, no marker — indistinguishable from one written before the change.
+    let mut old = store.clone();
+    old.put(KEY_TREE, &core.tree.serialize()).unwrap();
+    let highest = core.tree.highest_node().unwrap();
+    for page in 0..=(highest / crate::tree_store::NODES_PER_PAGE) {
+        old.delete(crate::tree_store::page_key(page)).unwrap();
+    }
+    old.delete(crate::tree_store::KEY_TREE_PAGED).unwrap();
+
+    let mut reopened = Hypercore::<Vec<u8>, _, _>::open(author(113), Bytes, old.clone()).expect("an older store opens");
+    assert!(same_tree(&core.tree, &reopened.tree), "the tree read back from the old blob differs");
+
+    reopened.append(&numbered(120)).unwrap();
+    reopened.persist().unwrap();
+    assert!(
+        old.get(crate::tree_store::KEY_TREE_PAGED).unwrap().is_some(),
+        "the next persist did not page the tree"
+    );
+    assert!(old.get(KEY_TREE).unwrap().is_none(), "the old blob was left behind");
+
+    let again = Hypercore::<Vec<u8>, _, _>::open(author(113), Bytes, old).expect("the upgraded store opens");
+    assert!(same_tree(&reopened.tree, &again.tree), "the upgraded store reads back differently");
+    assert_eq!(again.len(), 121);
+}
+
+/// The point of the change, asserted in bytes: appending to a long log must not
+/// cost more than appending to a short one. Whole-tree persistence made the
+/// thousandth append write about a hundred times what the tenth did.
+#[test]
+fn an_append_writes_a_bounded_number_of_bytes() {
+    let store = CountedStore::default();
+    let mut core = Hypercore::<Vec<u8>, _, _>::new(author(114), Bytes, store.clone());
+    let (mut early, mut late) = (0u64, 0u64);
+
+    for n in 0..1000usize {
+        let before = store.bytes.get();
+        core.append(&numbered(n)).unwrap();
+        core.persist().unwrap();
+        let wrote = store.bytes.get() - before;
+        if n == 10 {
+            early = wrote;
+        }
+        if n == 999 {
+            late = wrote;
+        }
+    }
+
+    // What the whole-tree form wrote for the same append, from the same run: the
+    // blob it would have put at `KEY_TREE`.
+    let whole = core.tree.serialize().len();
+    println!("one append and persist wrote {early} bytes at block 10, {late} bytes at block 999 (the whole tree is {whole} bytes)");
+    assert!(
+        late < early * 3,
+        "appending to a long log still costs much more than to a short one: {early} bytes at block 10, {late} at block 999"
+    );
+    // And small in absolute terms: the whole tree of 1,000 blocks is ~96 KB.
+    assert!(late < 8 * 1024, "one append wrote {late} bytes");
+}
+
+/// A signed head still verifies over a tree that came back from pages — which is
+/// what the format exists to protect.
+#[test]
+fn a_head_still_verifies_over_a_paged_tree() {
+    let store = SharedStore::default();
+    let mut core = Hypercore::<Vec<u8>, _, _>::new(author(115), Bytes, store.clone());
+    for n in 0..50 {
+        core.append(&numbered(n)).unwrap();
+    }
+    core.persist().unwrap();
+    let head = core.head().cloned().expect("a head after appends");
+
+    let reopened = Hypercore::<Vec<u8>, _, _>::open(author(115), Bytes, store).expect("it opens");
+    assert!(verify_signed_head(&author(115).public(), &head), "the head does not verify");
+    assert_eq!(reopened.tree.root_hash(), head.root, "the paged tree's root is not the signed one");
+    assert_eq!(reopened.tree.len(), head.length);
 }

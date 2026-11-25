@@ -258,9 +258,10 @@ impl<T, C: Codec<T>, S: Store> Replica<T, C, S> {
     /// [`crate::KEY_META`] keys. A replica never clears blocks, so — unlike a
     /// [`Hypercore`] — there is no presence map to store.
     pub fn persist(&mut self) -> Result<(), Error<S::Error>> {
-        let tree = self.tree.serialize();
+        // In pages, so a block that arrives writes the nodes it brought rather
+        // than the whole tree (ADR-0059).
+        crate::tree_store::write(&mut self.store, &mut self.tree, crate::KEY_TREE).map_err(Error::Storage)?;
         let meta = encode_replica_meta(self.head.as_ref());
-        self.store.put(crate::KEY_TREE, &tree).map_err(Error::Storage)?;
         self.store.put(crate::KEY_META, &meta).map_err(Error::Storage)?;
         Ok(())
     }
@@ -272,12 +273,20 @@ impl<T, C: Codec<T>, S: Store> Replica<T, C, S> {
     /// with [`Error::Corrupt`]; [`Error::NotPersisted`] if the store was never
     /// persisted. Block bytes are read on demand via [`get`](Self::get).
     pub fn open(public: PublicKey, codec: C, store: S) -> Result<Self, Error<S::Error>> {
-        let tree_bytes = store.get(crate::KEY_TREE).map_err(Error::Storage)?;
         let meta_bytes = store.get(crate::KEY_META).map_err(Error::Storage)?;
-        let (Some(tree_bytes), Some(meta_bytes)) = (tree_bytes, meta_bytes) else {
+        // Paged if this store was written since paging, the blob if before it.
+        let stored = crate::tree_store::read(&store).map_err(Error::Storage)?;
+        let tree = match stored {
+            crate::tree_store::Stored::Tree(tree) => Some(tree),
+            crate::tree_store::Stored::Corrupt => return Err(Error::Corrupt),
+            crate::tree_store::Stored::NotPaged => match store.get(crate::KEY_TREE).map_err(Error::Storage)? {
+                Some(bytes) => Some(MerkleTree::deserialize(&bytes).ok_or(Error::Corrupt)?),
+                None => None,
+            },
+        };
+        let (Some(mut tree), Some(meta_bytes)) = (tree, meta_bytes) else {
             return Err(Error::NotPersisted);
         };
-        let mut tree = MerkleTree::deserialize(&tree_bytes).ok_or(Error::Corrupt)?;
         let head = decode_replica_meta(&meta_bytes).ok_or(Error::Corrupt)?;
         // Blocks may run ahead of the last head the replica fully matched (each was
         // verified against the newer head it arrived with). Only the verified head can

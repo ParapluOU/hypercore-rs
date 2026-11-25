@@ -8,6 +8,81 @@ impl MerkleTree {
         Self::default()
     }
 
+    // ---------------------------------------------------------------------------
+    // The only two ways `nodes` may be touched. Everything else in this crate
+    // goes through them, which is what lets a store write what a change touched
+    // instead of the whole tree (`changed_nodes` / `dropped_nodes`).
+    // ---------------------------------------------------------------------------
+
+    /// Write `node` at its own index, recording it as changed.
+    fn put_node(&mut self, node: Node) {
+        self.dropped.remove(&node.index);
+        self.changed.insert(node.index);
+        self.nodes.insert(node.index, node);
+    }
+
+    /// Remove the node at `index`, recording it as dropped. `true` if one went.
+    fn drop_node(&mut self, index: u64) -> bool {
+        let gone = self.nodes.remove(&index).is_some();
+        if gone {
+            self.changed.remove(&index);
+            self.dropped.insert(index);
+        }
+        gone
+    }
+
+    /// The node at `index`, if the tree holds it. What a store writes.
+    pub fn node(&self, index: u64) -> Option<Node> {
+        self.nodes.get(&index).copied()
+    }
+
+    /// Every node, in flat-index order — for a store writing the tree whole.
+    pub fn all_nodes(&self) -> impl Iterator<Item = Node> + '_ {
+        self.nodes.values().copied()
+    }
+
+    /// The highest node index the tree holds, if any — how far a store's pages go.
+    pub fn highest_node(&self) -> Option<u64> {
+        self.nodes.keys().next_back().copied()
+    }
+
+    /// Nodes written since the last [`forget_changes`](Self::forget_changes). A
+    /// tree that was just built reports all of them, so a first store writes
+    /// everything and a later one writes only what moved.
+    pub fn changed_nodes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.changed.iter().copied()
+    }
+
+    /// Nodes removed since the last [`forget_changes`](Self::forget_changes) —
+    /// what a store must delete rather than merely stop writing.
+    pub fn dropped_nodes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.dropped.iter().copied()
+    }
+
+    /// Whether anything has changed since the last [`forget_changes`](Self::forget_changes).
+    pub fn has_changes(&self) -> bool {
+        !self.changed.is_empty() || !self.dropped.is_empty()
+    }
+
+    /// A store says it has written what [`changed_nodes`](Self::changed_nodes)
+    /// and [`dropped_nodes`](Self::dropped_nodes) named.
+    pub fn forget_changes(&mut self) {
+        self.changed.clear();
+        self.dropped.clear();
+    }
+
+    /// Rebuild a tree from a `length` and the nodes a store had — the paged
+    /// counterpart of [`deserialize`](Self::deserialize). Every node counts as
+    /// changed, so a tree loaded this way and then persisted writes itself out
+    /// again rather than assuming what a store holds.
+    pub fn from_parts(length: u64, nodes: impl IntoIterator<Item = Node>) -> Self {
+        let mut tree = Self { length, ..Self::default() };
+        for node in nodes {
+            tree.put_node(node);
+        }
+        tree
+    }
+
     /// Number of appended blocks.
     pub fn len(&self) -> u64 {
         self.length
@@ -21,14 +96,11 @@ impl MerkleTree {
     pub fn append(&mut self, data: &[u8]) -> u64 {
         let block = self.length;
         let mut cur = block * 2;
-        self.nodes.insert(
-            cur,
-            Node {
-                index: cur,
-                hash: leaf_hash(data),
-                size: data.len() as u64,
-            },
-        );
+        self.put_node(Node {
+            index: cur,
+            hash: leaf_hash(data),
+            size: data.len() as u64,
+        });
 
         // Climb while a *left* sibling is already present (we add left-to-right,
         // so only completed parents roll up).
@@ -43,14 +115,11 @@ impl MerkleTree {
             };
             let right = self.nodes[&cur];
             let p = flat::parent(cur);
-            self.nodes.insert(
-                p,
-                Node {
-                    index: p,
-                    hash: parent_hash(&left, &right),
-                    size: left.size + right.size,
-                },
-            );
+            self.put_node(Node {
+                index: p,
+                hash: parent_hash(&left, &right),
+                size: left.size + right.size,
+            });
             cur = p;
         }
 
@@ -77,8 +146,12 @@ impl MerkleTree {
             return false;
         }
         // Keep only nodes fully within the surviving prefix; what remains is the
-        // fully-built tree of the first `new_len` blocks.
-        self.nodes.retain(|&i, _| flat::block_range(i).1 <= new_len);
+        // fully-built tree of the first `new_len` blocks. Dropped through
+        // `drop_node`, so a store learns which keys to delete.
+        let going: Vec<u64> = self.nodes.keys().copied().filter(|&i| flat::block_range(i).1 > new_len).collect();
+        for index in going {
+            self.drop_node(index);
+        }
         self.length = new_len;
         true
     }
@@ -135,7 +208,9 @@ impl MerkleTree {
         if off != bytes.len() {
             return None; // trailing garbage
         }
-        Some(MerkleTree { nodes, length })
+        // Through `from_parts`, so a tree loaded from a blob reports every node as
+        // changed and a first paged persist writes all of them.
+        Some(MerkleTree::from_parts(length, nodes.into_values()))
     }
 
     /// The root nodes the tree *would* have if truncated to its first `len`
@@ -219,8 +294,9 @@ impl MerkleTree {
     pub fn reorg(&mut self, other: &MerkleTree) -> u64 {
         let ancestors = self.lowest_common_ancestor(other);
         self.truncate(ancestors); // keep the shared prefix (no-op if a == len)
-        for (&idx, &node) in &other.nodes {
-            self.nodes.insert(idx, node); // adopt the divergent suffix
+        let theirs: Vec<Node> = other.nodes.values().copied().collect();
+        for node in theirs {
+            self.put_node(node); // adopt the divergent suffix
         }
         self.length = other.length;
         ancestors
@@ -467,7 +543,7 @@ impl MerkleTree {
     /// (see [`MerkleTree::is_intact`]); a missing node is restorable from a remote
     /// [`NodeProof`] via [`MerkleTree::recover_node`].
     pub fn remove_node(&mut self, index: u64) -> bool {
-        self.nodes.remove(&index).is_some()
+        self.drop_node(index)
     }
 
     /// The flat-tree indices of every node a fully-built tree of this length
@@ -564,7 +640,7 @@ impl MerkleTree {
     pub fn recover_node(&mut self, proof: &NodeProof, expected_root: &Hash) -> bool {
         match proof.verify(expected_root) {
             Some(node) => {
-                self.nodes.insert(node.index, node);
+                self.put_node(node);
                 true
             }
             None => false,

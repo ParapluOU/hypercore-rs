@@ -499,3 +499,14 @@ personal data** (this repo is public; use repo-relative paths).
   inlining. A handful of `Relaxed` counters at the coarse entry points — calls, and edges walked —
   named the real one in one run and then proved the fix in the same units. They cost a few
   nanoseconds beside the walks they count.
+- **A storage format change needs three tests, not one.** That it round-trips is the easy one.
+  The two that catch real breakage: a store written by the *previous* code still opens (and is
+  upgraded in place, so nobody runs a migration), and the thing the change was for is asserted in
+  the units it was about — bytes written per append, not seconds. A fourth if the format is
+  security-bearing: the tamper test must reach the new layout, or it silently stops testing
+  anything (ours flipped a byte in a blob that paging had deleted, and the test "passed" only
+  because the unwrap panicked for a different reason).
+- **Funnel a tracked mutation through one place.** Persisting incrementally means something must
+  know what changed; spreading that bookkeeping over every mutation site is how a node goes
+  unwritten and a store comes back subtly short. Two private helpers, and a rule that nothing
+  else may touch the collection, turn it into a property the compiler helps keep.

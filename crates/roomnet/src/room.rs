@@ -326,7 +326,9 @@ where
 
     /// The current deterministic linear order of all delivered nodes.
     pub fn order(&self) -> Vec<NodeId> {
-        self.lin.order()
+        let order = crate::metrics::timing_order(|| self.lin.order());
+        crate::metrics::order(order.len() as u64);
+        order
     }
 
     /// The authoritative (finalized) materialized snapshot — what the node API
@@ -352,10 +354,12 @@ where
         if seq > 0 && !self.lin.contains(&NodeId::new(self.local_key, seq - 1)) {
             return Err(Error::OwnFeedPending);
         }
-        let heads: Vec<NodeId> = self.lin.heads().into_iter().collect();
+        let heads: Vec<NodeId> = crate::metrics::timing_heads(|| self.lin.heads().into_iter().collect());
+        crate::metrics::heads(self.lin.len() as u64);
         let entry = Entry::new(heads.clone(), op.to_vec());
         self.local.append(&entry)?;
-        self.local.persist()?; // durable — the local writer survives a restart
+        crate::metrics::persist();
+        crate::metrics::timing_persist(|| self.local.persist())?; // durable — the local writer survives a restart
 
         let node = NodeId::new(self.local_key, seq);
         match self.lin.add(node, &heads) {
@@ -748,7 +752,8 @@ where
         // entry, we already reference everything — another would add nothing (and with
         // confirmation stalled, a checkpoint per poll swells the DAG without end)
         let latest = self.local.len().checked_sub(1).map(|seq| NodeId::new(self.local_key, seq));
-        let heads = self.lin.heads();
+        let heads = crate::metrics::timing_heads(|| self.lin.heads());
+        crate::metrics::heads(self.lin.len() as u64);
         let referenced = latest.is_some_and(|latest| heads.len() == 1 && heads.contains(&latest));
         self.own_recovery.is_none()
             && indexing
@@ -952,9 +957,11 @@ where
     /// fold. They still surface as [`Finalized`] deltas (a version bump the
     /// driver's sink may care about), just with an empty payload.
     fn advance(&mut self) -> Result<(), Error<StoreErr<F>>> {
+        crate::metrics::advance();
         // 1. Finalized prefix grows monotonically — fold only the new suffix.
-        let fin = self.lin.finalized();
+        let fin = crate::metrics::timing_order(|| self.lin.finalized());
         if fin.len() > self.finalized_len {
+            let _timing = crate::metrics::FinalFoldTiming::start();
             for i in self.finalized_len..fin.len() {
                 let node = fin[i];
                 let payload = self.payloads.get(&node).cloned().unwrap_or_default();
@@ -979,13 +986,18 @@ where
                     version: (i as u64) + 1,
                 });
             }
+            crate::metrics::finalized_folds((fin.len() - self.finalized_len) as u64);
             self.finalized_len = fin.len();
         }
 
         // 2. Live view = finalized checkpoint + the unconfirmed tail (optimistic).
         //    finalized() is a true prefix of order(), so the tail is order[finalized_len..].
-        self.live_proj.reset_to(self.finalized_proj.snapshot());
-        let order = self.lin.order();
+        crate::metrics::live_reset();
+        crate::metrics::timing_reset(|| self.live_proj.reset_to(self.finalized_proj.snapshot()));
+        let order = crate::metrics::timing_order(|| self.lin.order());
+        crate::metrics::order(order.len() as u64);
+        crate::metrics::live_folds(order.len().saturating_sub(self.finalized_len) as u64);
+        let _live_timing = crate::metrics::LiveFoldTiming::start();
         debug_assert!(
             order.len() >= self.finalized_len,
             "finalized must be a prefix of order"

@@ -1353,3 +1353,87 @@ reconfiguration leaves a view that starts with its new base and names nothing tw
 `crates/autobase/tests/retention_cost.rs` asserts the cost in counted work: over 400 nodes with
 five asks each, `shift` drives stay proportional to the nodes, no `sees` walks an edge, and every
 clock is served from the cache.
+
+## ADR-0059 — hypercore: the Merkle tree is persisted in pages, not as one blob
+**Context:** `MerkleTree::serialize` writes every node the tree holds — about `2 × length`
+of them at 48 bytes each — and both `Hypercore::persist` and `Replica::persist` are called on
+every append by any consumer that wants durability per entry. So appending one block wrote
+`O(length)` bytes and writing a log of `n` blocks one at a time cost `O(n²)`: measured in the
+crate's own test, one append-and-persist at block 999 wrote the whole 95,728-byte tree.
+
+**Decision:** keep the tree in pages of `NODES_PER_PAGE` (64) consecutive node indices, one
+store key each, and write only the pages whose nodes changed. The tree itself says which those
+are: every mutation inside `merkle` now goes through `put_node`/`drop_node`, which record
+`changed_nodes` and `dropped_nodes` until a persister calls `forget_changes`. Appending a block
+touches the new leaf and the `O(log n)` parents rolling up over it, whose flat indices cluster
+near `2 × length`, so one append dirties one or two pages.
+
+**Direction — this moves *toward* upstream, not away.** Upstream keeps its tree in a file of
+fixed-size node records addressed by node index and writes the few records a change touches;
+the single blob was *our* divergence (it came with ADR-0041's "one store, reserved high keys"),
+and this removes it. What remains different is only the shape storage takes: our `Store` is a
+`u64 -> bytes` map with no seeking, so a page of 64 nodes stands in for a byte range of a file.
+
+**Why it does not weaken trustlessness.** The guarantee at stake is that a reader who does not
+trust the writer can still verify every block: the Merkle tree authenticates the blocks, and the
+signed head authenticates the tree. Nothing here touches what is verified or who may verify it.
+- *What is written* is the same nodes with the same `(index, size, hash)` content — only
+  grouped differently on the way to storage. No node is summarised, derived on demand, or
+  taken on trust: a page holds the hashes themselves.
+- *What is checked on open* is unchanged and still adversarial: `Hypercore::open` and
+  `Replica::open` re-verify the persisted head against the author's public key *and* against
+  the tree read back, so a store whose pages were edited — by the machine's owner or anyone
+  else — fails with `Corrupt` exactly as a doctored blob did. The crate's tamper test now flips
+  a byte inside a page and still demands `Corrupt`.
+- *No assumption about participants* is introduced. This makes **work** cheaper, not a **trust
+  decision** cheaper: nothing about the writer's honesty, identity or authentication is relied
+  on anywhere in the change. (Contrast a hypothetical "skip verification because the writer is
+  authenticated", which would be a trust-model change and would belong behind a seam, opt-in,
+  with a far harder argument.)
+
+**An older store still opens, and upgrades in place.** The paged form is announced by a key of
+its own (`KEY_TREE_PAGED`) rather than a version inside the metadata record, whose decoder
+rejects trailing bytes. `open` finds no marker on a store written before this change, falls back
+to the blob at `KEY_TREE`, and the next `persist` lays the pages down and deletes the blob. One
+step, in place, nothing to run. A store written by this code and opened by code from before it
+would find no blob and report `NotPersisted` — the compatibility is one-way, which is the usual
+direction and is stated here rather than discovered.
+
+**Consequence:** one append-and-persist writes ~5 KB whatever the log's length (a page, the
+presence bitfield and the metadata) against ~96 KB at a thousand blocks. Opening a long log is
+now a few hundred small reads instead of one large one. The presence bitfield and the metadata
+are still written whole: a bitfield is one bit per block, some three orders of magnitude smaller
+than the tree it sat beside, so paging it would be ceremony without a measurement behind it.
+
+**Limits:** `MerkleTree` now carries two index sets of bookkeeping, and a mutation that reached
+`nodes` without going through `put_node`/`drop_node` would silently fail to be persisted — which
+is why those are the only two ways the crate may touch it, and why the reopen tests compare node
+for node rather than by root hash alone. The page size is a guess tuned by one consideration
+(an append should dirty one page, an open should not be thousands of reads) and no measurement
+across backends.
+
+**Validation:** in `crates/hypercore/src/tests.rs` — a paged tree reopens node for node after
+200 appends each persisted; a truncate takes its pages with it (nothing the tree dropped is left
+in the store); a store in the old blob form opens, reads back identically, and is paged by the
+next persist with the blob gone; an append at block 999 writes less than three times what one at
+block 10 wrote, and under 8 KB; and a signed head still verifies over a tree that came back from
+pages. The tamper test flips a byte in a page.
+
+## Standing note — record every deviation with a trust argument, not a test result
+Every entry here must say three things when it differs from upstream: **what upstream does**,
+**what we do instead**, and **why it does not weaken the model** — the point of this substrate
+being collaboration that needs no trust in the participants. "It passes the tests" is not that
+argument; tests show we did what we meant, not that what we meant is sound.
+
+The distinction worth keeping in hand: a change that makes **work** cheaper (a memo of a pure
+function, a different grouping of the same bytes on disk, an incremental recomputation) cannot
+weaken the model, and the argument is short. A change that makes a **trust decision** cheaper by
+assuming something about the participants — that a writer is authenticated, that a peer is
+honest, that a quorum is reachable — is a different animal: it belongs behind a seam, opt-in,
+and the argument has to carry the weight of saying which deployments may take it. Two entries
+show the first shape: ADR-0058 retains ordering state as a memo and says so (*the retained state
+is a memo of work, never an input to a decision*), and declines upstream's node retirement with
+its cost named; ADR-0059 regroups the same hashes on disk and re-verifies on open as before.
+
+Where this repository has already deviated and not said so, say so when you find it, even if it
+is not your change.

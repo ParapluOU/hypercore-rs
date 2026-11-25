@@ -50,6 +50,8 @@ pub mod native;
 #[cfg(feature = "ws")]
 pub mod ws;
 
+pub mod metrics;
+
 pub use autobase::{NodeId, WriterKey};
 /// The linearizer's work counters — what a room's ordering cost, countable from a
 /// consumer's own benchmark (see [`autobase::metrics`]).

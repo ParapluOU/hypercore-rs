@@ -12,7 +12,7 @@
 //!
 //! [flat-tree]: https://github.com/mafintosh/flat-tree
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Domain-separation prefixes.
 const LEAF: u8 = 0x00;
@@ -61,10 +61,22 @@ fn tree_hash(roots: &[Node]) -> Hash {
 }
 
 /// An append-only flat-tree Merkle tree.
+///
+/// It records which nodes have been written or dropped since a persister last
+/// said it had stored them ([`changed_nodes`](MerkleTree::changed_nodes),
+/// [`dropped_nodes`](MerkleTree::dropped_nodes),
+/// [`forget_changes`](MerkleTree::forget_changes)), so a store can write the
+/// handful a change touched instead of the whole tree. Every mutation inside this
+/// crate goes through `put_node`/`drop_node`, which is what keeps that record
+/// honest — nothing else may touch `nodes`.
 #[derive(Clone, Debug, Default)]
 pub struct MerkleTree {
     nodes: BTreeMap<u64, Node>,
     length: u64,
+    /// Nodes written since the last `forget_changes` (a fresh tree's are all new).
+    changed: BTreeSet<u64>,
+    /// Nodes removed since the last `forget_changes`.
+    dropped: BTreeSet<u64>,
 }
 
 
