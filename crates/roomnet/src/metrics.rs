@@ -79,6 +79,12 @@ pub(crate) fn persist() {
 
 /// Time `f`, adding what it took to `counter`. The clock reading is tens of
 /// nanoseconds against the work these wrap, which is why they are timed at all.
+///
+/// **Not on `wasm32-unknown-unknown`**, where `Instant::now` has no clock to read
+/// and panics — and the panic is a trap at the first append, which is to say the
+/// whole thing falls over. The counts are still kept there; only the timings are
+/// not, and a host that wants them has a clock to measure with anyway.
+#[cfg(not(target_arch = "wasm32"))]
 fn timed<T>(counter: &'static AtomicU64, f: impl FnOnce() -> T) -> T {
     let at = std::time::Instant::now();
     let out = f();
@@ -86,13 +92,23 @@ fn timed<T>(counter: &'static AtomicU64, f: impl FnOnce() -> T) -> T {
     out
 }
 
+#[cfg(target_arch = "wasm32")]
+fn timed<T>(_counter: &'static AtomicU64, f: impl FnOnce() -> T) -> T {
+    f()
+}
+
 pub(crate) fn timing_reset<T>(f: impl FnOnce() -> T) -> T {
     timed(&RESET_NS, f)
 }
 /// A fold loop's time, added when the guard goes out of scope — for a loop that
-/// borrows too much to pass as a closure.
-pub(crate) struct Timing(&'static AtomicU64, std::time::Instant);
+/// borrows too much to pass as a closure. Keeps no clock on
+/// `wasm32-unknown-unknown`, for the reason given on [`timed`].
+pub(crate) struct Timing(
+    &'static AtomicU64,
+    #[cfg(not(target_arch = "wasm32"))] std::time::Instant,
+);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Timing {
     fn drop(&mut self) {
         self.0.fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
@@ -104,7 +120,11 @@ pub(crate) struct FinalFoldTiming;
 
 impl FinalFoldTiming {
     pub(crate) fn start() -> Timing {
-        Timing(&FINAL_FOLD_NS, std::time::Instant::now())
+        Timing(
+            &FINAL_FOLD_NS,
+            #[cfg(not(target_arch = "wasm32"))]
+            std::time::Instant::now(),
+        )
     }
 }
 
@@ -113,7 +133,11 @@ pub(crate) struct LiveFoldTiming;
 
 impl LiveFoldTiming {
     pub(crate) fn start() -> Timing {
-        Timing(&LIVE_FOLD_NS, std::time::Instant::now())
+        Timing(
+            &LIVE_FOLD_NS,
+            #[cfg(not(target_arch = "wasm32"))]
+            std::time::Instant::now(),
+        )
     }
 }
 pub(crate) fn timing_heads<T>(f: impl FnOnce() -> T) -> T {

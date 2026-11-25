@@ -510,3 +510,11 @@ personal data** (this repo is public; use repo-relative paths).
   know what changed; spreading that bookkeeping over every mutation site is how a node goes
   unwritten and a store comes back subtly short. Two private helpers, and a rule that nothing
   else may touch the collection, turn it into a property the compiler helps keep.
+- **`just wasm` compiles for wasm32; it does not run there.** `std::time::Instant::now()`
+  compiles cleanly for `wasm32-unknown-unknown` and *panics* at run time — there is no clock to
+  read — so timing instrumentation added to a crate a browser host loads passes the gate and
+  then traps on the first call. In a release build the trap surfaces as `RuntimeError:
+  unreachable` with no message, from a consumer's point of view "the core does not start", and
+  even asking the core for its last error traps in turn. Anything on a path a browser reaches
+  must keep its clock behind `#[cfg(not(target_arch = "wasm32"))]`, and the gate cannot tell you
+  that you forgot.
