@@ -2274,3 +2274,39 @@ record, and dials by key land on the wrong one.
 - `Authority::needs_verdict(payload)`, default `true`: a non-authority entry of a kind that needs
   none takes effect where it stands in a gated room.
 - Test: such an op takes effect while another from the same writer waits.
+
+## autobase: the ordering state is retained, not rebuilt per call (ADR-0058)
+
+**Did**
+- `crates/autobase/src/metrics.rs`: process-global `Relaxed` work counters — `order`,
+  `plain_order`, `confirmed_view` (and how many resumed), `shifts`, `is_confirmed`, `sees` and the
+  edges it walked, `clock` and whether it was cached. `snapshot()` / `Counters::since` make the
+  cost of a call countable, so an attribution is measured instead of read off a profiler's symbol
+  names. Re-exported by `roomnet` as `order_metrics`.
+- `Linearizer` keeps every node's vector clock (built in `add` by joining its dependencies'),
+  answers `sees` from it, and retains the confirmation frontier so `confirmed_view` resumes.
+  `clock_walked` keeps the closure walk as the definition the cache is tested against.
+- `tests/retained.rs`: the five correctness properties (cache equals the walk, `sees` equals a
+  walk, resumed equals a replay at every prefix, the view only extends, a reconfiguration
+  discards the frontier) over generated cooperative and partitioned DAGs.
+  `tests/retention_cost.rs`: the cost, asserted in counted work.
+- Measured on the linearizer alone: one append to a 200-node log went from 518,851 edges walked
+  to 0, and from 984 `shift` drives to 13. The convergence suite runs in 0.16 s against 2.22 s.
+
+**Lessons**
+- The counters live in one process, so a test that reads them cannot share a binary with another
+  test that drives a linearizer — cargo runs a binary's tests in parallel threads and the counts
+  interleave. The cost assertion therefore has a test binary of its own. It passed alone and
+  failed beside its neighbours, which is a confusing way to find that out.
+- `plain_order` was the obvious suspect (a full topological sort with fresh collections per call)
+  and was not the cost: at 200 nodes it ran 7 times per append, against ~2,900 closure walks under
+  the confirmation predicates. Counting beats reading symbol names.
+
+**Next**
+- Retiring confirmed nodes from the DAG (upstream `_removeNode`), which is what bounds memory now
+  that every node keeps a clock.
+- `hypercore::Hypercore::persist` re-serializes the **whole** Merkle tree (`MerkleTree::serialize`
+  writes all ~2n nodes) and the presence bitfield on every `append`, so a consumer that appends
+  one entry at a time writes O(length) bytes per entry. With the linearizer no longer quadratic
+  this is the next thing in the way; upstream stores tree nodes by node index and writes the
+  O(log n) that changed. It is a storage-format change and is not attempted here.

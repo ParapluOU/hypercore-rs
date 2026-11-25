@@ -61,11 +61,33 @@ impl Linearizer {
         for d in &dep_set {
             self.dependents.entry(*d).or_default().insert(node);
         }
+
+        // The node's clock is its dependencies' clocks joined, plus itself. Causal
+        // delivery means every dependency is already here with its own clock built,
+        // so this is O(writers) per node — and no reachability question ever has to
+        // walk the closure again. Upstream does exactly this in `Node.active()`.
+        let mut clock = Clock::default();
+        for d in &dep_set {
+            if let Some(dc) = self.clocks.get(d) {
+                for (key, length) in dc.iter() {
+                    clock.raise(key, length);
+                }
+            }
+        }
+        clock.raise(node.key, node.seq + 1);
+        self.clocks.insert(node, clock);
+
         self.deps.insert(node, dep_set);
         self.dependents.entry(node).or_default();
         self.next_seq.insert(node.key, node.seq + 1);
 
         Ok(())
+    }
+
+    /// Drop the retained confirmation state outright — the committee or the base
+    /// moved, so what was confirmed under the old one proves nothing.
+    fn invalidate_confirmation(&mut self) {
+        *self.confirmed.lock().expect("confirmation cache") = None;
     }
 
     /// The deterministic linearization: the **confirmed view first** (the precise
@@ -75,6 +97,7 @@ impl Linearizer {
     /// only on the node set, never on arrival order. When nothing is confirmed this is
     /// exactly [`plain_order`](Self::plain_order).
     pub fn order(&self) -> Vec<NodeId> {
+        crate::metrics::order();
         let confirmed = self.confirmed_view();
         if confirmed.is_empty() {
             return self.plain_order();
@@ -97,6 +120,7 @@ impl Linearizer {
     /// front of it, and [`quorum_degree`](Self::quorum_degree) uses it as a plain
     /// topological order.
     fn plain_order(&self) -> Vec<NodeId> {
+        crate::metrics::plain_order();
         // Remaining unsatisfied dependencies per node.
         let mut indegree: BTreeMap<NodeId, usize> =
             self.deps.iter().map(|(n, d)| (*n, d.len())).collect();
@@ -205,6 +229,7 @@ impl Linearizer {
         self.base = base;
         self.base_clock = clock;
         self.indexers = Some(indexers.into_iter().collect());
+        self.invalidate_confirmation();
         Ok(())
     }
 
@@ -224,26 +249,20 @@ impl Linearizer {
     /// alone, never from a payload or a clock value a writer reports about itself.
     pub fn sees(&self, a: &NodeId, b: &NodeId) -> bool {
         if a == b {
+            crate::metrics::sees(0);
             return true;
         }
         if !self.deps.contains_key(a) || !self.deps.contains_key(b) {
+            crate::metrics::sees(0);
             return false;
         }
-        let mut stack = vec![*a];
-        let mut visited: BTreeSet<NodeId> = BTreeSet::new();
-        while let Some(node) = stack.pop() {
-            if let Some(ds) = self.deps.get(&node) {
-                for d in ds {
-                    if d == b {
-                        return true;
-                    }
-                    if visited.insert(*d) {
-                        stack.push(*d);
-                    }
-                }
-            }
-        }
-        false
+        // `a`'s clock counts, per writer, how many of its nodes are in `a`'s causal
+        // history; writers being append-only and gap-free, "saw `b.seq + 1` nodes of
+        // `b.key`" *is* "sees `b`". So this is the closure walk, precomputed.
+        crate::metrics::sees(0);
+        self.clocks
+            .get(a)
+            .is_some_and(|clock| clock.includes(&b.key, b.seq + 1))
     }
 
     /// The **vector [`Clock`]** of `node`: for every writer, the count of its nodes
@@ -253,6 +272,17 @@ impl Linearizer {
     /// node. This is the substrate the faithful `consensus.js` port reads from
     /// (ADR-0015); like `sees`, it is computed from DAG shape alone.
     pub fn clock(&self, node: &NodeId) -> Clock {
+        if let Some(clock) = self.clocks.get(node) {
+            crate::metrics::clock_cached();
+            return clock.clone();
+        }
+        Clock::default()
+    }
+
+    /// [`clock`](Self::clock) by walking the causal closure, which is what the cache
+    /// stands in for. Kept as the definition the cache is tested against
+    /// (`clocks_are_the_closure_walked`), never on a hot path.
+    pub fn clock_walked(&self, node: &NodeId) -> Clock {
         let mut clock = Clock::default();
         if !self.deps.contains_key(node) {
             return clock;
@@ -263,7 +293,9 @@ impl Linearizer {
         let mut stack = vec![*node];
         let mut visited: BTreeSet<NodeId> = BTreeSet::new();
         visited.insert(*node);
+        let mut steps = 0u64;
         while let Some(v) = stack.pop() {
+            steps += 1;
             clock.raise(v.key, v.seq + 1);
             if let Some(ds) = self.deps.get(&v) {
                 for d in ds {
@@ -273,6 +305,7 @@ impl Linearizer {
                 }
             }
         }
+        crate::metrics::clock(steps);
         clock
     }
 
@@ -527,6 +560,7 @@ impl Linearizer {
     /// [`is_confirmable_at`](Self::is_confirmable_at) (used by the stage-4 merge
     /// walk). This is the precise rule the conservative `finalized()` approximates.
     fn is_confirmed(&self, target: &NodeId, parent: Option<&NodeId>, removed: &Clock) -> bool {
+        crate::metrics::is_confirmed();
         let Some(majority) = self.majority() else {
             return false;
         };
@@ -682,6 +716,7 @@ impl Linearizer {
     /// One `shift`: yield the next confirmed tail, or resolve a confirmed merge, or
     /// nothing. Mutates `removed` for the nodes it yields.
     fn shift_once(&self, removed: &mut Clock) -> Vec<NodeId> {
+        crate::metrics::shift();
         let tails = self.indexer_tails(removed);
         for tail in &tails {
             if self.is_confirmed(tail, None, removed) {
@@ -739,13 +774,24 @@ impl Linearizer {
     /// [`order`](Self::order) is being aligned to (ADR-0043 / the swap).
     pub fn confirmed_view(&self) -> Vec<NodeId> {
         if self.majority().is_none() {
+            crate::metrics::confirmed_view(false);
             return self.base.clone();
         }
-        // after a reconfiguration, the pinned base first; confirmation continues from it
-        // with the current indexers alone
-        let mut removed = self.base_clock.clone();
-        let mut emitted: BTreeSet<NodeId> = self.base.iter().copied().collect();
-        let mut out: Vec<NodeId> = self.base.clone();
+        // Resume where the last call left off. The confirmed view only ever grows
+        // under new nodes — nothing confirmed is ever unconfirmed — so the frontier
+        // it reached is a sound place to carry on from, and a call that confirms
+        // nothing new costs one lock and a clone instead of a replay of the log.
+        // A reconfiguration is the one thing that moves the base, and it drops this.
+        let mut held = self.confirmed.lock().expect("confirmation cache");
+        let state = held.get_or_insert_with(|| Confirmed {
+            view: self.base.clone(),
+            removed: self.base_clock.clone(),
+            emitted: self.base.iter().copied().collect(),
+        });
+        crate::metrics::confirmed_view(!state.view.is_empty());
+        let mut removed = std::mem::take(&mut state.removed);
+        let mut emitted = std::mem::take(&mut state.emitted);
+        let mut out = std::mem::take(&mut state.view);
         loop {
             let batch = self.shift_once(&mut removed);
             if batch.is_empty() {
@@ -773,6 +819,9 @@ impl Linearizer {
                 out.push(node);
             }
         }
+        state.removed = removed;
+        state.emitted = emitted;
+        state.view = out.clone();
         out
     }
 

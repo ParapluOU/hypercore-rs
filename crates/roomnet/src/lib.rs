@@ -51,6 +51,9 @@ pub mod native;
 pub mod ws;
 
 pub use autobase::{NodeId, WriterKey};
+/// The linearizer's work counters — what a room's ordering cost, countable from a
+/// consumer's own benchmark (see [`autobase::metrics`]).
+pub use autobase::metrics as order_metrics;
 pub use admission::{Access, Admission, ConnectRequest, Grant};
 pub use authority::{Authority, Verdict};
 pub use config::{Origin, RoomConfig, ServerConfig};

@@ -25,8 +25,17 @@
 //! is *manifestly* independent of arrival order (so determinism is obvious), and
 //! reproduces the canonical linearizations in `reference/js/autobase/DESIGN.md`.
 //! See ADR-0014.
+//!
+//! We do, however, keep upstream's *retained state* where recomputing it was the
+//! cost rather than the clarity: every node's vector clock (so no reachability
+//! question walks the causal closure) and the confirmation frontier a
+//! [`Linearizer::confirmed_view`] reached (so a later call resumes instead of
+//! replaying the log). Both are memos of work, never inputs to a decision, so the
+//! order remains a pure function of the node set. See ADR-0058, and
+//! [`metrics`] for counting what a call costs.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 /// A writer's stable identity: the 32-byte author public key
 /// (`identity::PublicKey::to_bytes()`, equivalently an Iroh `NodeId`).
@@ -157,6 +166,28 @@ pub struct Linearizer {
     /// Per writer, how many of its nodes the base holds (the base is causally closed,
     /// so this is its exact frontier).
     base_clock: Clock,
+    /// Every node's vector [`Clock`], built once as the node is added by joining its
+    /// dependencies' clocks (upstream builds the same thing in `Node.active()`).
+    /// Reachability questions — [`clock`](Linearizer::clock),
+    /// [`sees`](Linearizer::sees) — read it instead of walking the causal closure.
+    clocks: BTreeMap<NodeId, Clock>,
+    /// How far confirmation has got, kept between calls so a later one resumes
+    /// (see [`confirmed_view`](Linearizer::confirmed_view)). Discarded whenever the
+    /// DAG or the committee changes.
+    confirmed: Mutex<Option<Confirmed>>,
+}
+
+/// Confirmation state retained between calls: a confirmed view and the frontier it
+/// reached. The confirmed prefix only ever grows under new nodes, so resuming from
+/// here yields what a replay from scratch would.
+#[derive(Clone, Debug, Default)]
+struct Confirmed {
+    /// The confirmed view so far.
+    view: Vec<NodeId>,
+    /// `removed`: per writer, how many of its nodes the view holds.
+    removed: Clock,
+    /// The view's members, for the weave's "already emitted" test.
+    emitted: BTreeSet<NodeId>,
 }
 
 /// Why a [`Linearizer::reconfigure`] was refused.
@@ -174,4 +205,5 @@ pub enum ReconfigureError {
     BeyondConfirmed { confirmed: usize, wanted: usize },
 }
 
+pub mod metrics;
 mod linearizer;

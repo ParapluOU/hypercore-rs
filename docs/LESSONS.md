@@ -487,3 +487,15 @@ personal data** (this repo is public; use repo-relative paths).
   with a writer checkpointing every second). Anything that checks "tree length == head length" on
   persisted state must allow for this; `Replica::open` now truncates to the verified head instead
   of reporting the store corrupt (which made the whole room unopenable).
+- **A "pure function of the node set" is a cost model, not just a correctness story.** `order` /
+  `finalized` / `confirmed_view` were recomputed from nothing per call, which makes determinism
+  manifest and makes an interactive consumer quadratic: it asks after every append. Retaining the
+  work as a *memo* — per-node clocks, the confirmation frontier — keeps purity (the retained state
+  is never an input to a decision) and removes the cost. Prove it with a differential test that
+  asks after every add and compares against a linearizer asked only once, **at every prefix**, not
+  merely at the end.
+- **Put work counters in the crate, not in the profiler.** `perf` named a symbol that turned out
+  not to be the cost (`plain_order`), and its call graph was useless through a debug build's
+  inlining. A handful of `Relaxed` counters at the coarse entry points — calls, and edges walked —
+  named the real one in one run and then proved the fix in the same units. They cost a few
+  nanoseconds beside the walks they count.

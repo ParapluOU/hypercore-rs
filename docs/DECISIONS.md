@@ -1302,3 +1302,54 @@ repeats itself only for the keepalive; a keepalive of ten ticks over a hundred s
 times; a keepalive of zero leaves the hello and the advert on change; a newcomer's hello is
 answered with what the room holds, addressed to it, and only its first frame is; and an empty
 room answers with its own zero-length `Have`.
+
+## ADR-0058 — autobase: the ordering state is retained, not rebuilt on every call
+**Context:** `order`, `finalized` and `confirmed_view` were pure functions of the node set,
+recomputed from nothing on each call (ADR-0014, ADR-0042, ADR-0043). That is what made
+determinism manifest, and it is also quadratic-to-cubic in the length of the log: a
+`confirmed_view` drives `shift` from an empty `removed` clock over the whole DAG, and every
+confirmation predicate under it asks `sees` and `clock`, each a fresh depth-first walk of the
+causal closure. A consumer that appends and then asks for the order — which is what any
+interactive consumer does, several times per append — pays for the whole history on every
+keystroke. Counted with the new `metrics` counters, one append to a log of 200 nodes cost 984
+`shift` drives, ~2,900 `sees`, ~2,900 `clock` calls and **518,851 DAG edges walked**; at 50 nodes
+it was 15,226 edges. Upstream (`reference/js/autobase/lib/linearizer.js`) has none of this cost:
+each `Node` carries a vector `clock` built once in `active()` by joining its dependencies'
+clocks, `Consensus` keeps its `removed` clock as state and shifts forward, and yielded nodes are
+*removed* from the DAG (`_removeNode`) so the working set is the unconfirmed tip.
+
+**Decision:** keep three things between calls, taking upstream's first two ideas and not its third.
+- **Every node's vector clock**, built in `add` by joining its dependencies' clocks (they are
+  present by causal delivery) and raising its own — `O(writers)` per node, once.
+- **Reachability read off that clock**: `sees(a, b)` is `clock(a).includes(b.key, b.seq + 1)`.
+  The equivalence is the one `clock`'s own documentation already stated, and holds because
+  writers are append-only and gap-free. No predicate walks the closure any more.
+- **The confirmation frontier** a `confirmed_view` reached (its view, its `removed` clock and the
+  emitted set), so the next call resumes instead of replaying. Sound because the confirmed view
+  only ever grows under new nodes; a `reconfigure` moves the base and discards it.
+
+The order is still a pure function of the node set — the retained state is a memo of work, never
+an input to a decision — so determinism and convergence are unchanged. Nodes are **not** retired
+from the DAG as upstream retires them: that would change what `order` and the public DAG
+accessors can answer about history, and it is not needed for the cost.
+
+**Consequence:** the same append to a log of 200 nodes costs 13 `shift` drives, 4 `sees`, 6
+`clock` calls and **0** edges walked. Memory grows by one clock per node (`O(nodes × writers)`),
+which is the trade upstream makes too. `clock_walked` stays as the definition the cache is tested
+against, and `Linearizer` now holds a `Mutex` for the retained frontier, so it is still `Sync`
+while `confirmed_view` takes `&self`.
+
+**Limits:** memory is now proportional to nodes × writers, where before only the DAG was kept;
+retiring confirmed nodes (upstream's `_removeNode`) is the answer to that and is not done here.
+`confirmed_prefix` and `quorum_degree` still compute from scratch — they are not on a consumer's
+hot path, and they are far cheaper now that no predicate walks the closure.
+
+**Validation:** `crates/autobase/tests/retained.rs` — over cooperative, lightly partitioned and
+heavily partitioned generated DAGs at several seeds and writer counts: every node's cached clock
+equals `clock_walked`; `sees` equals a walk of the dependency map for every ordered pair; a
+linearizer asked after *every* add answers exactly what one asked only once does, at every
+prefix, for both `finalized` and `order`; the confirmed view only ever extends; and a
+reconfiguration leaves a view that starts with its new base and names nothing twice.
+`crates/autobase/tests/retention_cost.rs` asserts the cost in counted work: over 400 nodes with
+five asks each, `shift` drives stay proportional to the nodes, no `sees` walks an edge, and every
+clock is served from the cache.
