@@ -104,7 +104,9 @@ pub(crate) fn timing_reset<T>(f: impl FnOnce() -> T) -> T {
 /// borrows too much to pass as a closure. Keeps no clock on
 /// `wasm32-unknown-unknown`, for the reason given on [`timed`].
 pub(crate) struct Timing(
-    &'static AtomicU64,
+    // Read by `Drop`, which there is none of on wasm32 — the counter is still named
+    // there so the call sites stay one piece of code.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] &'static AtomicU64,
     #[cfg(not(target_arch = "wasm32"))] std::time::Instant,
 );
 
