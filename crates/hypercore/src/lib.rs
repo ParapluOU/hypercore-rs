@@ -29,12 +29,12 @@ const HEAD_DOMAIN: u8 = 0xC0;
 /// very top of the `u64` space, so a collision would need ~1.8e19 blocks — a clean
 /// divergence from upstream's separate per-section files (ADR-0041).
 const KEY_META: u64 = u64::MAX; // fork + signed head + prologue
-const KEY_TREE: u64 = u64::MAX - 1; // serialized MerkleTree
 const KEY_PRESENCE: u64 = u64::MAX - 2; // serialized presence Bitfield
 const KEY_USERDATA: u64 = u64::MAX - 3; // app metadata map (set_user_data/get_user_data)
-// `KEY_TREE` above is the tree as one blob, which is what a store written before
-// paging holds; the tree is now kept in pages by node index (`tree_store`), so an
-// append writes what it touched instead of the whole tree. See ADR-0059.
+// `u64::MAX - 1` held the tree as one blob and is left unused: the tree is kept
+// in pages by node index (`tree_store`), so an append writes what it touched
+// instead of the whole tree (ADR-0059), and the blob form is no longer written
+// or read (ADR-0060).
 mod tree_store;
 
 fn head_message(fork: u64, length: u64, root: &Hash) -> Vec<u8> {

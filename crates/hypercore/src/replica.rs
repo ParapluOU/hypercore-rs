@@ -254,13 +254,13 @@ impl<T, C: Codec<T>, S: Store> Replica<T, C, S> {
     /// resume payoff: a node recovers a remote writer's *verified* log from local
     /// storage without re-fetching it from peers. Block bytes are already written by
     /// [`add_block`](Self::add_block); this flushes the tree and head (which
-    /// otherwise live only in memory) under the reserved [`crate::KEY_TREE`] /
-    /// [`crate::KEY_META`] keys. A replica never clears blocks, so — unlike a
+    /// otherwise live only in memory) — the tree in its own pages, the head under
+    /// the reserved [`crate::KEY_META`] key. A replica never clears blocks, so — unlike a
     /// [`Hypercore`] — there is no presence map to store.
     pub fn persist(&mut self) -> Result<(), Error<S::Error>> {
         // In pages, so a block that arrives writes the nodes it brought rather
         // than the whole tree (ADR-0059).
-        crate::tree_store::write(&mut self.store, &mut self.tree, crate::KEY_TREE).map_err(Error::Storage)?;
+        crate::tree_store::write(&mut self.store, &mut self.tree).map_err(Error::Storage)?;
         let meta = encode_replica_meta(self.head.as_ref());
         self.store.put(crate::KEY_META, &meta).map_err(Error::Storage)?;
         Ok(())
@@ -274,15 +274,12 @@ impl<T, C: Codec<T>, S: Store> Replica<T, C, S> {
     /// persisted. Block bytes are read on demand via [`get`](Self::get).
     pub fn open(public: PublicKey, codec: C, store: S) -> Result<Self, Error<S::Error>> {
         let meta_bytes = store.get(crate::KEY_META).map_err(Error::Storage)?;
-        // Paged if this store was written since paging, the blob if before it.
-        let stored = crate::tree_store::read(&store).map_err(Error::Storage)?;
-        let tree = match stored {
+        // The tree is in its pages and nowhere else (ADR-0060): no marker means
+        // this store was never persisted.
+        let tree = match crate::tree_store::read(&store).map_err(Error::Storage)? {
             crate::tree_store::Stored::Tree(tree) => Some(tree),
             crate::tree_store::Stored::Corrupt => return Err(Error::Corrupt),
-            crate::tree_store::Stored::NotPaged => match store.get(crate::KEY_TREE).map_err(Error::Storage)? {
-                Some(bytes) => Some(MerkleTree::deserialize(&bytes).ok_or(Error::Corrupt)?),
-                None => None,
-            },
+            crate::tree_store::Stored::Nothing => None,
         };
         let (Some(mut tree), Some(meta_bytes)) = (tree, meta_bytes) else {
             return Err(Error::NotPersisted);

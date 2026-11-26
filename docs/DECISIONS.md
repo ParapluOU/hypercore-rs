@@ -1414,10 +1414,56 @@ across backends.
 
 **Validation:** in `crates/hypercore/src/tests.rs` — a paged tree reopens node for node after
 200 appends each persisted; a truncate takes its pages with it (nothing the tree dropped is left
-in the store); a store in the old blob form opens, reads back identically, and is paged by the
-next persist with the blob gone; an append at block 999 writes less than three times what one at
+in the store); an append at block 999 writes less than three times what one at
 block 10 wrote, and under 8 KB; and a signed head still verifies over a tree that came back from
-pages. The tamper test flips a byte in a page.
+pages. The tamper test flips a byte in a page. (The upgrade from the blob form was validated
+here too until ADR-0060 removed it.)
+
+## ADR-0060 — hypercore: the whole-tree blob is gone, and an older store cannot be opened
+**Context:** ADR-0059 moved the Merkle tree into pages by node index but kept the blob it
+replaced readable: `tree_store::read` answered `NotPaged` for a store with no page marker, both
+`Hypercore::open` and `Replica::open` then fell back to deserializing the blob, and the next
+`write` laid the pages down and deleted it. Two things were wrong with keeping it.
+
+The first is that it was not the only writer of a blob. `Hypercore::recover_signed_suffix`
+rebuilds the tree from the whole verified feed and wrote it with `store.put(KEY_TREE, …)`,
+outside `tree_store` — so on any store that had been persisted since paging, a recovery left
+*fresh* bytes in the blob under *stale* pages, and the next `open` read the pages, found a tree
+shorter than the head that vouched for it, and returned `Corrupt`. A log recovered after a crash
+could not be reopened. The fallback is what hid it: with the blob readable, the write looked
+like a supported shape rather than a path nothing reads.
+
+The second is the general one: a format kept only to be read is a shape every later reader has
+to reason about, and nothing in it is exercised by use.
+
+**Decision:** pages are the only form the tree takes. `tree_store::write` no longer takes a blob
+key and no longer deletes one; `read` answers `Nothing` where it answered `NotPaged`, which both
+openers now treat as "never persisted"; `recover_signed_suffix` writes through `tree_store`
+like every other writer of the tree; `Hypercore::purge` deletes the pages and the marker
+(`tree_store::purge`) where it used to delete the blob; and `u64::MAX - 1` is left unused rather
+than reassigned, so the key that held the blob stays legible in a hex dump of an old store.
+
+**The break, said plainly: stores in the older whole-tree format can no longer be opened.** They
+are not detected and reported — a store with no page marker is indistinguishable from one that
+was never persisted, and `open` answers `NotPersisted`. This is taken deliberately, while no
+deployment of this crate holds data that must survive. There is no migration and none is
+offered; a store in the old form is re-created from its source.
+
+**Why it does not weaken the model.** Nothing about what is trusted changes. The tree is the
+same hashes in the same shape — only read from pages instead of a blob — and every open still
+re-verifies the persisted head against the persisted tree and the author's public key, so a
+tampered page, a wrong key or a mismatched tree/head pair fails exactly as before. The change
+removes a *write* path that no reader read, which is a soundness gain and not a trade: a
+recovery's tree is now the tree a reopen gets.
+
+**Validation:** `a_recovered_suffix_is_what_a_reopen_reads` in `crates/hypercore/src/tests.rs`
+persists a hundred blocks, recovers a signed suffix to a hundred and twenty, and reopens —
+asserting the length and the tree node for node. It fails with `Corrupt` against the code before
+this entry, which is how the fault above was found rather than reasoned about. The storage-failure
+sweep in `recover_signed_suffix_preserves_prefix_and_rejects_tamper_forks_and_storage_failure`
+now fails the first tree page instead of the blob key, so the "nothing is promoted on a failed
+write" guarantee is still asserted over the key the tree actually goes to. The rest of the
+suite is unchanged: 79 tests pass.
 
 ## Standing note — record every deviation with a trust argument, not a test result
 Every entry here must say three things when it differs from upstream: **what upstream does**,

@@ -2333,7 +2333,7 @@ fn recover_signed_suffix_preserves_prefix_and_rejects_tamper_forks_and_storage_f
     assert!(local
         .recover_signed_suffix(&different_fork, &suffix)
         .is_err());
-    for fail_at in [2, KEY_TREE, KEY_PRESENCE, KEY_META] {
+    for fail_at in [2, crate::tree_store::page_key(0), KEY_PRESENCE, KEY_META] {
         local.store.fail_at = Some(fail_at);
         assert!(local.recover_signed_suffix(&head, &suffix).is_err());
         assert_eq!(local.len(), 1);
@@ -2427,43 +2427,6 @@ fn a_truncate_takes_its_pages_with_it() {
     assert!(same_tree(&core.tree, &reopened.tree), "after a truncate the store still holds nodes the tree dropped");
 }
 
-/// The upgrade: a store in the old whole-blob form opens, and the next persist
-/// lays the pages down and takes the blob away — no migration to run.
-#[test]
-fn a_store_from_before_paging_opens_and_is_upgraded() {
-    let store = SharedStore::default();
-    let mut core = Hypercore::<Vec<u8>, _, _>::new(author(113), Bytes, store.clone());
-    for n in 0..120 {
-        core.append(&numbered(n)).unwrap();
-    }
-    core.persist().unwrap();
-
-    // Put the store back into the old form by hand: the tree as one blob, no
-    // pages, no marker — indistinguishable from one written before the change.
-    let mut old = store.clone();
-    old.put(KEY_TREE, &core.tree.serialize()).unwrap();
-    let highest = core.tree.highest_node().unwrap();
-    for page in 0..=(highest / crate::tree_store::NODES_PER_PAGE) {
-        old.delete(crate::tree_store::page_key(page)).unwrap();
-    }
-    old.delete(crate::tree_store::KEY_TREE_PAGED).unwrap();
-
-    let mut reopened = Hypercore::<Vec<u8>, _, _>::open(author(113), Bytes, old.clone()).expect("an older store opens");
-    assert!(same_tree(&core.tree, &reopened.tree), "the tree read back from the old blob differs");
-
-    reopened.append(&numbered(120)).unwrap();
-    reopened.persist().unwrap();
-    assert!(
-        old.get(crate::tree_store::KEY_TREE_PAGED).unwrap().is_some(),
-        "the next persist did not page the tree"
-    );
-    assert!(old.get(KEY_TREE).unwrap().is_none(), "the old blob was left behind");
-
-    let again = Hypercore::<Vec<u8>, _, _>::open(author(113), Bytes, old).expect("the upgraded store opens");
-    assert!(same_tree(&reopened.tree, &again.tree), "the upgraded store reads back differently");
-    assert_eq!(again.len(), 121);
-}
-
 /// The point of the change, asserted in bytes: appending to a long log must not
 /// cost more than appending to a short one. Whole-tree persistence made the
 /// thousandth append write about a hundred times what the tenth did.
@@ -2486,8 +2449,7 @@ fn an_append_writes_a_bounded_number_of_bytes() {
         }
     }
 
-    // What the whole-tree form wrote for the same append, from the same run: the
-    // blob it would have put at `KEY_TREE`.
+    // What the whole-tree form wrote for the same append, from the same run.
     let whole = core.tree.serialize().len();
     println!("one append and persist wrote {early} bytes at block 10, {late} bytes at block 999 (the whole tree is {whole} bytes)");
     assert!(
@@ -2514,4 +2476,31 @@ fn a_head_still_verifies_over_a_paged_tree() {
     assert!(verify_signed_head(&author(115).public(), &head), "the head does not verify");
     assert_eq!(reopened.tree.root_hash(), head.root, "the paged tree's root is not the signed one");
     assert_eq!(reopened.tree.len(), head.length);
+}
+
+/// A recovery writes the tree too, and what it writes must be what a reopen
+/// reads. The recovery used to put the tree down as one blob while the pages
+/// from the last persist stayed where they were, so a reopen read the *older*
+/// tree and the head no longer matched it.
+#[test]
+fn a_recovered_suffix_is_what_a_reopen_reads() {
+    let mut source = Hypercore::<Vec<u8>, _, _>::new(author(115), Bytes, MemoryStore::new());
+    for n in 0..120 {
+        source.append(&numbered(n)).unwrap();
+    }
+    let head = source.head().unwrap().clone();
+    let suffix: Vec<Vec<u8>> = (100..120).map(|n| source.block(n).unwrap().unwrap()).collect();
+
+    let store = SharedStore::default();
+    let mut local = Hypercore::<Vec<u8>, _, _>::new(author(115), Bytes, store.clone());
+    for n in 0..100 {
+        local.append(&numbered(n)).unwrap();
+    }
+    // The pages are down for a hundred blocks; the recovery takes it to 120.
+    local.persist().unwrap();
+    local.recover_signed_suffix(&head, &suffix).unwrap();
+
+    let reopened = Hypercore::<Vec<u8>, _, _>::open(author(115), Bytes, store).expect("a store a recovery wrote opens");
+    assert_eq!(reopened.len(), 120, "the reopened core is at the length the recovery reached");
+    assert!(same_tree(&local.tree, &reopened.tree), "the reopened tree is not the one the recovery left");
 }

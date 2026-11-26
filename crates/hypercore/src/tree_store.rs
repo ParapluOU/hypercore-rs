@@ -22,11 +22,11 @@
 //! with no seeking, so a "page" of nodes stands in for a byte offset in a file.
 //! See ADR-0059.
 //!
-//! **An older store still opens.** The paged form is announced by its own key
+//! **Pages are the only form.** The paged form is announced by its own key
 //! rather than by a version inside the metadata record, whose decoder rejects
-//! trailing bytes: [`read`] finds no marker on a store written by the old code
-//! and says so, the caller falls back to the blob, and the next [`write`] lays
-//! the pages down and deletes the blob. One step, in place, no migration to run.
+//! trailing bytes; a store with no marker was never persisted. The whole-tree
+//! blob is gone, and with it the fallback that opened one — stores in the older
+//! whole-tree format can no longer be opened (ADR-0060).
 
 use merkle::{Hash, MerkleTree, Node};
 use storage::Store;
@@ -40,7 +40,7 @@ pub(crate) const NODES_PER_PAGE: u64 = 64;
 const NODE_BYTES: usize = 48;
 
 /// Announces the paged form and holds `[length u64][pages u64]`. Its absence
-/// means a store from before paging, whose tree is the blob at `KEY_TREE`.
+/// means a store that was never persisted.
 pub(crate) const KEY_TREE_PAGED: u64 = u64::MAX - 4;
 
 /// Page `p` lives at `KEY_TREE_PAGE_TOP - p`. Block bytes occupy keys
@@ -89,13 +89,11 @@ fn decode_page(bytes: &[u8]) -> Option<Vec<Node>> {
 
 /// Write the pages the tree's changes touched, and the marker. Clears the tree's
 /// record of what changed, so the next call writes only what moved after this
-/// one. `blob_key` is the old whole-tree key, deleted once pages are down.
-pub(crate) fn write<S: Store>(store: &mut S, tree: &mut MerkleTree, blob_key: u64) -> Result<(), S::Error> {
-    let already_paged = store.contains(KEY_TREE_PAGED)?;
-
-    // Which pages a node that changed or went away belongs to. A tree just built,
-    // or just loaded from a blob, reports every node as changed — so the first
-    // call after an upgrade writes all of its pages.
+/// one.
+pub(crate) fn write<S: Store>(store: &mut S, tree: &mut MerkleTree) -> Result<(), S::Error> {
+    // Which pages a node that changed or went away belongs to. A tree just built
+    // reports every node as changed — so the first call after one is built writes
+    // all of its pages, which is what a recovery relies on.
     let mut pages: std::collections::BTreeSet<u64> = tree.changed_nodes().map(page_of).collect();
     pages.extend(tree.dropped_nodes().map(page_of));
 
@@ -118,29 +116,40 @@ pub(crate) fn write<S: Store>(store: &mut S, tree: &mut MerkleTree, blob_key: u6
     marker.extend_from_slice(&count.to_le_bytes());
     store.put(KEY_TREE_PAGED, &marker)?;
 
-    // The upgrade: once the pages are down, the blob is what is stale.
-    if !already_paged {
-        store.delete(blob_key)?;
-    }
-
     tree.forget_changes();
     Ok(())
+}
+
+/// Delete the tree: every page the marker accounts for, and the marker. For
+/// [`Hypercore::purge`](crate::Hypercore::purge), which took the whole-tree blob
+/// away and must take the pages away in its stead.
+pub(crate) fn purge<S: Store>(store: &mut S) -> Result<(), S::Error> {
+    let Some(marker) = store.get(KEY_TREE_PAGED)? else {
+        return Ok(());
+    };
+    if marker.len() == 16 {
+        let pages = u64::from_le_bytes(marker[8..16].try_into().expect("16 bytes"));
+        for page in 0..pages {
+            store.delete(page_key(page))?;
+        }
+    }
+    store.delete(KEY_TREE_PAGED)
 }
 
 /// What a store had to say about its tree.
 pub(crate) enum Stored {
     /// The tree, read from its pages.
     Tree(MerkleTree),
-    /// This store predates paging: its tree is the blob the caller falls back to.
-    NotPaged,
-    /// A marker or a page that cannot be read — corruption, not an older format.
+    /// There is no tree here: the store was never persisted.
+    Nothing,
+    /// A marker or a page that cannot be read.
     Corrupt,
 }
 
 /// The tree from its pages.
 pub(crate) fn read<S: Store>(store: &S) -> Result<Stored, S::Error> {
     let Some(marker) = store.get(KEY_TREE_PAGED)? else {
-        return Ok(Stored::NotPaged);
+        return Ok(Stored::Nothing);
     };
     if marker.len() != 16 {
         return Ok(Stored::Corrupt);

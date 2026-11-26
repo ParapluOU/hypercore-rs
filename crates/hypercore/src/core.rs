@@ -129,9 +129,10 @@ impl<T, C: Codec<T>, S: Store> Hypercore<T, C, S> {
         for i in 0..self.tree.len() {
             self.store.delete(i).map_err(Error::Storage)?;
         }
-        for k in [KEY_META, KEY_TREE, KEY_PRESENCE, KEY_USERDATA] {
+        for k in [KEY_META, KEY_PRESENCE, KEY_USERDATA] {
             self.store.delete(k).map_err(Error::Storage)?;
         }
+        crate::tree_store::purge(&mut self.store).map_err(Error::Storage)?;
         self.tree = MerkleTree::new();
         self.presence = Bitfield::new();
         self.head = None;
@@ -230,7 +231,11 @@ impl<T, C: Codec<T>, S: Store> Hypercore<T, C, S> {
         for (offset, bytes) in suffix.iter().enumerate() {
             self.store.put(start + offset as u64, bytes).map_err(Error::Storage)?;
         }
-        self.store.put(KEY_TREE, &tree.serialize()).map_err(Error::Storage)?;
+        // In pages, like every other write of the tree: a blob here would be
+        // read by nothing, and used to be read *under* the pages the last persist
+        // left, so a reopen after a recovery got the older tree and failed its
+        // own head check.
+        crate::tree_store::write(&mut self.store, &mut tree).map_err(Error::Storage)?;
         self.store.put(KEY_PRESENCE, &presence.serialize()).map_err(Error::Storage)?;
         let meta = Self::encode_meta_parts(self.fork, Some(head), self.prologue.as_ref());
         self.store.put(KEY_META, &meta).map_err(Error::Storage)?;
@@ -650,8 +655,9 @@ impl<T, C: Codec<T>, S: Store> Hypercore<T, C, S> {
     /// browser (OPFS) writer survives a reload. Block bytes are already written on
     /// [`append`](Self::append); this flushes the parts that otherwise live only in
     /// memory — the Merkle tree, the presence map, the signed head, the fork, and
-    /// any prologue — under three reserved high keys ([`KEY_TREE`], [`KEY_PRESENCE`],
-    /// [`KEY_META`]) that no realistic block index can collide with.
+    /// any prologue — the tree in its own pages and the rest under reserved high
+    /// keys ([`KEY_PRESENCE`], [`KEY_META`]) that no realistic block index can
+    /// collide with.
     ///
     /// The author's **secret key is never written** — it belongs to the caller's
     /// keyring, not the data store; `open` takes it back as a parameter.
@@ -660,7 +666,7 @@ impl<T, C: Codec<T>, S: Store> Hypercore<T, C, S> {
         // touched rather than all ~2x length of them (ADR-0059). The presence map
         // and the metadata are still written whole: a bitfield is one bit a block,
         // some three orders of magnitude smaller than the tree it sat beside.
-        crate::tree_store::write(&mut self.store, &mut self.tree, KEY_TREE).map_err(Error::Storage)?;
+        crate::tree_store::write(&mut self.store, &mut self.tree).map_err(Error::Storage)?;
         let presence = self.presence.serialize();
         let meta = self.encode_meta();
         self.store.put(KEY_PRESENCE, &presence).map_err(Error::Storage)?;
@@ -681,16 +687,12 @@ impl<T, C: Codec<T>, S: Store> Hypercore<T, C, S> {
 
         let meta_bytes = store.get(KEY_META).map_err(Error::Storage)?;
         let presence_bytes = store.get(KEY_PRESENCE).map_err(Error::Storage)?;
-        // A store written before paging keeps its tree as one blob; one written
-        // since keeps it in pages, and says so. Either opens (ADR-0059).
-        let paged = crate::tree_store::read(&store).map_err(Error::Storage)?;
-        let tree = match paged {
+        // The tree is kept in pages by node index and nowhere else (ADR-0059,
+        // ADR-0060): no marker means this store was never persisted.
+        let tree = match crate::tree_store::read(&store).map_err(Error::Storage)? {
             crate::tree_store::Stored::Tree(tree) => Some(tree),
             crate::tree_store::Stored::Corrupt => return Err(Error::Corrupt),
-            crate::tree_store::Stored::NotPaged => match store.get(KEY_TREE).map_err(Error::Storage)? {
-                Some(bytes) => Some(MerkleTree::deserialize(&bytes).ok_or(Error::Corrupt)?),
-                None => None,
-            },
+            crate::tree_store::Stored::Nothing => None,
         };
         let (Some(meta_bytes), Some(tree), Some(presence_bytes)) = (meta_bytes, tree, presence_bytes) else {
             return Err(Error::NotPersisted);

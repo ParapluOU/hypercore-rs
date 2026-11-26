@@ -2320,8 +2320,8 @@ record, and dials by key land on the wrong one.
   `from_parts`, so a tree loaded from a blob reports every node as changed and writes itself out.
 - `hypercore::tree_store`: the tree in pages of 64 node indices, one store key each, written only
   where a node changed; a marker key announces the form and carries `length` and the page count.
-  `Hypercore::persist`/`open` and `Replica::persist`/`open` use it; an older store's blob is read
-  and replaced by pages on the next persist.
+  `Hypercore::persist`/`open` and `Replica::persist`/`open` use it. (An older store's blob was
+  read and replaced by pages on the next persist until ADR-0060 took that path out.)
 - Tests (in `crates/hypercore/src/tests.rs`, where the private keys are): reopen node for node,
   a truncate taking its pages with it, the old form opening and being upgraded, bytes per append
   bounded, and a signed head verifying over a tree read back from pages. The existing tamper test
@@ -2343,3 +2343,28 @@ record, and dials by key land on the wrong one.
 - Paging the presence bitfield, if a measurement ever asks for it (it is ~768 times smaller than
   the tree it sat beside, so nothing asks today).
 - Retiring confirmed nodes from the autobase DAG (ADR-0058's `Next`), still open.
+
+## hypercore: pages are the only form the tree takes (ADR-0060)
+
+**Did**
+- `hypercore::tree_store`: `write` no longer takes the blob key and no longer deletes a blob;
+  `Stored::NotPaged` becomes `Stored::Nothing` — no page marker means never persisted — and a
+  new `purge` deletes the pages and the marker.
+- `Hypercore::open` and `Replica::open`: the fallback that deserialized the blob is gone; both
+  read the pages and nothing else.
+- `Hypercore::recover_signed_suffix` writes the tree through `tree_store` rather than putting a
+  blob at the reserved key. This was a **fault**, not only a leftover: on a store already paged,
+  the recovery's blob sat under the previous persist's pages and the next `open` read the stale
+  tree and returned `Corrupt`.
+- `Hypercore::purge` takes the pages away where it took the blob away. `u64::MAX - 1` is left
+  unused rather than reassigned.
+- Tests: `a_recovered_suffix_is_what_a_reopen_reads` is new and fails with `Corrupt` against the
+  code before this; the storage-failure sweep fails the first tree page rather than the blob key;
+  the upgrade test (`a_store_from_before_paging_opens_and_is_upgraded`) goes with the path it
+  tested.
+
+**Didn't**
+- Detect or report an older store. A store with no page marker cannot be told from one that was
+  never persisted, so it answers `NotPersisted`. **Stores in the older whole-tree format can no
+  longer be opened**, and no migration is offered: taken deliberately while no deployment holds
+  data that must survive.
