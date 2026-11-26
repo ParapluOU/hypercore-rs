@@ -2368,3 +2368,23 @@ record, and dials by key land on the wrong one.
   never persisted, so it answers `NotPersisted`. **Stores in the older whole-tree format can no
   longer be opened**, and no migration is offered: taken deliberately while no deployment holds
   data that must survive.
+
+## hypercore: the whole-tree blob codec goes with the format it wrote (ADR-0061)
+
+**Did**
+- `merkle`: `MerkleTree::serialize` and `MerkleTree::deserialize` are gone. They were the
+  codec for the pre-ADR-0059 whole-tree blob; ADR-0060 removed the last caller of each, and
+  the `serialize` doc comment still claimed the tree was persisted that way.
+- `merkle` tests: the three round-trip and malformed-buffer tests of that codec go with it.
+- `hypercore` tests: the "whole tree" yardstick in `an_append_writes_a_bounded_number_of_bytes`
+  is computed from the node count and the layout (`16 + nodes * 48`) rather than by
+  serializing; and the banner over the storage tests no longer promises that a store written
+  before paging opens, which ADR-0060 deliberately stopped being true.
+- `hypercore::tree_store`: `purge`'s indifference to a marker that is not 16 bytes is
+  commented rather than silent — the page count cannot be read, so the pages stay and the
+  marker goes.
+
+**Didn't**
+- Change anything about what is trusted or how a tree is authenticated. A sparse core's nodes
+  are carried by the paged form as the blob carried them, and the paged form is asserted node
+  for node after 200 appends, across a truncate and across a recovery.

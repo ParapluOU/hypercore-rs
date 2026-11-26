@@ -1,7 +1,7 @@
 //! The Merkle tree on a [`Store`], in pages, so an append writes what it touched.
 //!
-//! The tree used to be persisted as one blob: [`MerkleTree::serialize`] writes
-//! every node it holds — about `2 × length` of them at 48 bytes each — and both
+//! The tree used to be persisted as one blob: a codec that wrote every node it
+//! held — about `2 × length` of them at 48 bytes each — and both
 //! [`Hypercore::persist`](crate::Hypercore::persist) and
 //! [`Replica::persist`](crate::Replica::persist) are called on every append. So
 //! appending one block wrote `O(length)` bytes, and writing a log of `n` blocks
@@ -127,6 +127,10 @@ pub(crate) fn purge<S: Store>(store: &mut S) -> Result<(), S::Error> {
     let Some(marker) = store.get(KEY_TREE_PAGED)? else {
         return Ok(());
     };
+    // A marker of any other length is the corruption [`read`] reports: the page
+    // count cannot be read, so the pages cannot be enumerated and are left where
+    // they are. The marker still goes, which is what makes the tree logically
+    // absent — physical reclamation is the backend's job either way.
     if marker.len() == 16 {
         let pages = u64::from_le_bytes(marker[8..16].try_into().expect("16 bytes"));
         for page in 0..pages {

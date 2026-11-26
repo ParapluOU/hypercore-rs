@@ -1465,6 +1465,52 @@ now fails the first tree page instead of the blob key, so the "nothing is promot
 write" guarantee is still asserted over the key the tree actually goes to. The rest of the
 suite is unchanged: 79 tests pass.
 
+## ADR-0061 — hypercore: the whole-tree blob codec goes with the format it wrote
+**Context:** ADR-0060 removed the last reader and the last writer of the whole-tree blob, but
+not the codec itself. `MerkleTree::serialize`/`deserialize` stayed in `merkle` — the layout
+`[length u64][node_count u64]` then 48 bytes a node — with a doc comment still saying
+"for persistence, so a hypercore can be reconstituted from storage", which had stopped being
+true: persistence goes through `tree_store`'s pages, and `tree_store::read` builds a tree with
+`MerkleTree::from_parts`, never through `deserialize`.
+
+Measured: `deserialize` had no caller anywhere outside `crates/merkle/src/tests.rs`, and
+`serialize` exactly one — `crates/hypercore/src/tests.rs`, where the byte count of the whole
+tree is the yardstick that "an append writes far less than the whole tree" is asserted
+against. So what remained was a codec for a format nothing writes, kept alive by its own
+round-trip tests and one measurement.
+
+**Decision:** the codec goes, and the yardstick is counted instead of serialized —
+`16 + tree.all_nodes().count() * 48`, which is the same number from the same layout without a
+function that exists to produce it. Its three tests go with it
+(`serialize_round_trips_root_proofs_and_byte_length`,
+`serialize_round_trips_a_sparse_tree_missing_block_bytes`,
+`deserialize_rejects_malformed_buffers`): each asserted that a format nothing reads survives a
+round trip. The stale banner over the hypercore storage tests, which still promised that "a
+store written before paging must still open", now says that pages are the only form and that
+there is no test of an older store, because ADR-0060 deliberately broke it.
+
+**The break is ADR-0060's, not a new one**, and it is the same sentence: stores in the older
+whole-tree format can no longer be opened. This entry removes the ability to *parse* such a
+store even by hand, which is the part that was left.
+
+**Why it does not weaken the model.** The tree is the same structure, authenticated the same
+way; what is gone is one encoding of it that no code path produced or consumed. A sparse
+core's nodes — the thing the removed tests were careful about, since they are what
+authenticates blocks whose bytes were cleared — are carried by the paged form exactly as the
+blob carried them: `tree_store::write` writes every page holding a node the tree still has,
+and the pages of a reopened store are asserted node for node after 200 appends and across a
+truncate.
+
+**Also in this entry, a smaller thing said out loud:** `tree_store::purge` ignores a marker
+that is not 16 bytes, where `read` reports the same input as `Stored::Corrupt`. That is
+deliberate and now commented — an unreadable marker means the page count cannot be read, so
+the pages cannot be enumerated and are left where they are; the marker still goes, which is
+what makes the tree logically absent, and physical reclamation is the backend's job either
+way.
+
+**Validation:** `cargo test --workspace` — `merkle` 44 tests, `hypercore` 79, everything else
+unchanged; `just wasm` builds.
+
 ## Standing note — record every deviation with a trust argument, not a test result
 Every entry here must say three things when it differs from upstream: **what upstream does**,
 **what we do instead**, and **why it does not weaken the model** — the point of this substrate

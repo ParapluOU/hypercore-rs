@@ -163,56 +163,6 @@ impl MerkleTree {
         self.roots().iter().map(|r| r.size).sum()
     }
 
-    /// Serialize the tree (its `length` + all retained nodes) for persistence, so
-    /// a hypercore can be reconstituted from storage — including a **sparse** core
-    /// whose block bytes were cleared, whose tree nodes are the only thing that
-    /// still authenticates the absent blocks. Layout: `[length u64][node_count u64]`
-    /// then, per node, `[index u64][size u64][hash 32B]`, all little-endian. Nodes
-    /// are emitted in flat-index order (the [`BTreeMap`] iteration order). Not
-    /// disk-compatible with upstream (ADR-0001).
-    pub fn serialize(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16 + self.nodes.len() * 48);
-        out.extend_from_slice(&self.length.to_le_bytes());
-        out.extend_from_slice(&(self.nodes.len() as u64).to_le_bytes());
-        for node in self.nodes.values() {
-            out.extend_from_slice(&node.index.to_le_bytes());
-            out.extend_from_slice(&node.size.to_le_bytes());
-            out.extend_from_slice(&node.hash);
-        }
-        out
-    }
-
-    /// Reconstruct a tree from [`serialize`](Self::serialize) output. Returns
-    /// `None` on a malformed buffer (too short, a node count that overruns, or
-    /// trailing bytes). Round-trips exactly: the restored tree has the same
-    /// `root_hash`, proofs, and `byte_length` as the original.
-    pub fn deserialize(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 16 {
-            return None;
-        }
-        let length = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
-        let count = u64::from_le_bytes(bytes[8..16].try_into().ok()?) as usize;
-        let mut nodes = BTreeMap::new();
-        let mut off = 16usize;
-        for _ in 0..count {
-            if off + 48 > bytes.len() {
-                return None;
-            }
-            let index = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
-            let size = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().ok()?);
-            let mut hash: Hash = [0u8; 32];
-            hash.copy_from_slice(&bytes[off + 16..off + 48]);
-            nodes.insert(index, Node { index, hash, size });
-            off += 48;
-        }
-        if off != bytes.len() {
-            return None; // trailing garbage
-        }
-        // Through `from_parts`, so a tree loaded from a blob reports every node as
-        // changed and a first paged persist writes all of them.
-        Some(MerkleTree::from_parts(length, nodes.into_values()))
-    }
-
     /// The root nodes the tree *would* have if truncated to its first `len`
     /// blocks, or `None` if any node that prefix needs is missing. `len == 0`
     /// yields the empty root set; `len > len()` yields `None`.

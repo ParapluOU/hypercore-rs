@@ -2355,10 +2355,12 @@ fn recover_signed_suffix_preserves_prefix_and_rejects_tamper_forks_and_storage_f
 
 // ---------------------------------------------------------------------------------
 // The tree is persisted in pages (ADR-0059), and a storage format is exactly the
-// kind of change where "the other tests pass" is not enough on its own: a store
-// written before paging must still open, what comes back must be what went in —
-// node for node, across a truncate — and an append must write a bounded number of
-// bytes, which is the point of the change.
+// kind of change where "the other tests pass" is not enough on its own: what
+// comes back must be what went in — node for node, across a truncate, and across
+// a recovery — and an append must write a bounded number of bytes, which is the
+// point of the change. Pages are the only form the tree takes (ADR-0060): a
+// store in the older whole-tree form is not opened, and there is no test that it
+// is.
 // ---------------------------------------------------------------------------------
 
 /// A [`Store`] that counts what is written through it, so "an append writes O(1)"
@@ -2449,8 +2451,10 @@ fn an_append_writes_a_bounded_number_of_bytes() {
         }
     }
 
-    // What the whole-tree form wrote for the same append, from the same run.
-    let whole = core.tree.serialize().len();
+    // What the whole-tree form wrote for the same append, from the same run: its
+    // length and node count, then 48 bytes a node. Counted rather than
+    // serialized — the blob codec is gone (ADR-0061).
+    let whole = 16 + core.tree.all_nodes().count() * 48;
     println!("one append and persist wrote {early} bytes at block 10, {late} bytes at block 999 (the whole tree is {whole} bytes)");
     assert!(
         late < early * 3,
