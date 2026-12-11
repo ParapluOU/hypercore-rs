@@ -239,3 +239,42 @@ fn remembering_who_was_greeted_is_bounded() {
         room.greeted_len()
     );
 }
+
+/// An op authored into a room this endpoint does not hold is refused, naming the
+/// room (ADR-0061). It answered `Ok(())` until then, which told the writer their
+/// work was in their log when nothing had been appended and nothing would ever be
+/// replicated — the one thing that could tell them otherwise is this error.
+#[test]
+fn an_op_into_a_room_that_is_not_held_is_refused_by_name() {
+    let mut driver = one_room(1_000);
+    const STRANGER: RoomId = [9; 32];
+
+    let refused = driver.append(STRANGER, &put(b"k", b"v"));
+
+    match refused {
+        Err(crate::room::Error::NotHeld(named)) => assert_eq!(
+            named, STRANGER,
+            "the refusal names the room that was not held, not the one that was"
+        ),
+        other => panic!("an unheld room must be refused by name, got {other:?}"),
+    }
+    assert!(
+        driver.transport().sent.is_empty(),
+        "and nothing was put on the wire for a room with no log to append to"
+    );
+}
+
+/// The control for the refusal above, so that test cannot pass by refusing
+/// everything: the room this driver *does* hold still takes an op and advertises it.
+#[test]
+fn a_room_that_is_held_still_takes_an_op() {
+    let mut driver = one_room(1_000);
+
+    driver.append(ROOM, &put(b"k", b"v")).expect("the held room takes the op");
+    driver.tick();
+
+    assert!(
+        matches!(driver.transport().adverts(ROOM).last(), Some(SyncMessage::Head { .. })),
+        "and the head it now holds is advertised"
+    );
+}

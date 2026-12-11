@@ -1529,3 +1529,43 @@ its cost named; ADR-0059 regroups the same hashes on disk and re-verifies on ope
 
 Where this repository has already deviated and not said so, say so when you find it, even if it
 is not your change.
+
+## ADR-0062 — roomnet: an append into a room that is not held is refused, not absorbed
+**Context:** `Driver::append` took an authored op, looked the room up, and answered `Ok(())`
+when it was not there — documented as "a no-op if the room is not held (matching the existing
+`run_server` semantics — hosting is an explicit prior step)". The prior step is a real one and
+that part is unchanged; what was wrong is the answer given when it was not taken.
+
+An append here is not a network event or a read that can reasonably come back empty. It is an
+op the local writer **authored**, and the whole point of the local log is that authoring into
+it does not depend on anybody else: `local_append` writes the entry, the entry changes the
+room's advert, and step (c) of `tick` advertises it, after which sync hands the peer whatever
+it lacks. That chain is what lets a writer go on working while a peer is slow or absent — and
+every link of it starts at the append. Answering `Ok` when no append happened told the writer
+their work was in their log when nothing had been written and nothing would ever be
+replicated. There is no later point at which that becomes visible: no error arrives, no entry
+appears, the advert does not change, and the op is simply not in the world.
+
+It is also indistinguishable, to a caller, from the success it is not. A caller that holds its
+rooms correctly never sees this; a caller whose sequence has a hole sees nothing either, which
+is how the hole survives.
+
+**Decision:** `Error::NotHeld(RoomId)`, naming the room, returned instead. The variant names
+the room rather than being a unit, because a caller driving many rooms needs to know which of
+its own sequence is wrong, and the id is the only thing it can act on.
+
+This is a widening of a return type that was already `Result`, so no caller's signature
+changes and no caller that propagates its errors needs an edit — a caller that discarded the
+result goes on discarding it, now discarding something meaningful.
+
+**What is deliberately left:** the `iroh` driver's command loop (`native/mod.rs`) drives
+`host`, `join_remote` and `append` from a channel and discards each result with `let _ =`.
+Surfacing those needs a reply path back to whoever sent the command — a change to that
+module's shape, not to this seam — and this crate has no `log` dependency in its sans-IO
+build, so there is nowhere to report to in passing. Named here rather than half-done.
+
+**Validation:** `an_op_into_a_room_that_is_not_held_is_refused_by_name` in
+`crates/roomnet/src/driver_tests.rs` asserts the variant, that it names the unheld room and
+not the held one, and that nothing reached the wire. `a_room_that_is_held_still_takes_an_op`
+is its control, so the first cannot pass by refusing everything. Falsified: restoring
+`Ok(())` fails exactly the first, reporting `got Ok(())`, and leaves the other nine green.

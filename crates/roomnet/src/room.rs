@@ -88,6 +88,15 @@ pub enum Error<SE> {
     StoreOpen(String),
     /// A reconfiguration of the indexers was refused (see [`Room::reconfigure`]).
     Reconfigure(autobase::ReconfigureError),
+    /// An op was authored into a room this endpoint does not hold, naming it.
+    ///
+    /// Holding a room is an explicit prior step ([`Driver::host`](crate::Driver::host) /
+    /// [`join_remote`](crate::Driver::join_remote)), so this is a mistake in the
+    /// caller's sequence and never something the network can cause. It is an error
+    /// rather than a silent no-op because the op is an **authored** one: the writer
+    /// believes it is in their log, and the only thing that could tell them otherwise
+    /// is this.
+    NotHeld(crate::server::RoomId),
 }
 
 /// What a [`Room::reconfigure`] did to the finalized state.

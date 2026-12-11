@@ -2388,3 +2388,44 @@ record, and dials by key land on the wrong one.
 - Change anything about what is trusted or how a tree is authenticated. A sparse core's nodes
   are carried by the paged form as the blob carried them, and the paged form is asserted node
   for node after 200 appends, across a truncate and across a recovery.
+
+## roomnet: an append into a room that is not held is refused, not absorbed (ADR-0062)
+
+**Did**
+- `room::Error::NotHeld(RoomId)` is new, and `Driver::append` returns it where it answered
+  `Ok(())`. The variant names the room: a caller driving many rooms needs to know which of
+  its own sequence is wrong, and the id is the only thing it can act on.
+- `Driver::append`'s doc says what it now does and why, rather than describing the no-op it
+  inherited from `run_server`'s semantics.
+- Tests: `an_op_into_a_room_that_is_not_held_is_refused_by_name` asserts the variant, that it
+  names the unheld room rather than the held one, and that nothing reached the wire;
+  `a_room_that_is_held_still_takes_an_op` is its control, so the first cannot pass by a
+  driver that refuses everything.
+
+**Decisions**
+- An authored append is the start of the only chain that gets a local op into the world —
+  `local_append`, the changed advert, step (c) of `tick`, then sync — so a silent `Ok` at its
+  head is unobservable everywhere downstream: no error arrives, no entry appears, the advert
+  does not change. That is what makes this an error rather than a tolerated no-op, and it is
+  the whole argument.
+- Widening a return type that was already `Result` keeps every caller compiling, so this is
+  not a break for a consumer that propagates its errors.
+
+**Lessons**
+- A no-op that is *documented* reads as a decision and stops being looked at. This one carried
+  a comment explaining itself ("hosting is an explicit prior step") that was true about the
+  precondition and silent about the consequence of breaking it.
+
+**Didn't**
+- Give the `iroh` driver's command loop (`native/mod.rs`) anywhere to report to. It discards
+  `host`, `join_remote` and `append` alike with `let _ =`; a reply path to the commander is a
+  change to that module's shape, and the sans-IO build has no `log` dependency to fall back
+  on. Named in the ADR rather than half-done.
+- Touch the transport. Whether a socket that has gone comes *back* is a separate question
+  (there is no reconnect in `ws.rs` at all) and is not this entry's.
+
+**Next**
+- Reconnection in `WsTransport`: with the log as the buffer and the advert re-sent on change,
+  a returning socket is all that is needed for accumulated work to replicate — so the gap is
+  the return itself, and `is_open` (which only turns false after a failed *send*) is too weak
+  a signal to drive it.

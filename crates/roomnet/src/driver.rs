@@ -107,12 +107,17 @@ where
     }
 
     /// Author a local op into `room`: [`local_append`](crate::Room::local_append)
-    /// then dispatch the outbounds. A no-op if the room is not held (matching the
-    /// existing `run_server` semantics — hosting is an explicit prior step).
+    /// then dispatch the outbounds.
+    ///
+    /// A room this endpoint does not hold is [`Error::NotHeld`] and **not** a no-op
+    /// (ADR-0062). Hosting is still an explicit prior step; what changed is what
+    /// happens when it was not taken — the op is an authored one, so answering `Ok`
+    /// told the writer their work was in their log when nothing had been appended
+    /// and nothing would be replicated.
     pub fn append(&mut self, room: RoomId, op: &[u8]) -> Result<(), Error<StoreErr<F>>> {
         let outs = match self.server.get_mut(room) {
             Some(r) => r.local_append(op)?,
-            None => return Ok(()),
+            None => return Err(Error::NotHeld(room)),
         };
         for o in outs {
             self.dispatch(room, o);
