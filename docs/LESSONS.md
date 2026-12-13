@@ -518,3 +518,12 @@ personal data** (this repo is public; use repo-relative paths).
   even asking the core for its last error traps in turn. Anything on a path a browser reaches
   must keep its clock behind `#[cfg(not(target_arch = "wasm32"))]`, and the gate cannot tell you
   that you forgot.
+- **A predicate can be true and still be the wrong question.** `WsTransport::is_open` was
+  `!outbound.is_closed()`, which answers "has a send failed yet" perfectly well — an
+  `UnboundedSender` closes once its receiver is gone, and the receiver was held by the writer
+  pump. Read as "is the socket up" it was a *lagging* indicator: a laptop that had slept read
+  as connected until something was sent. The cost was not a wrong answer but an absent
+  question — with a plausible-looking predicate already there, nothing suggested that the
+  socket's own state was unrepresented, and so reconnection looked as though it needed no new
+  signal. When a boolean is about to be used to *drive* something rather than to report, check
+  what it is a predicate **of**.

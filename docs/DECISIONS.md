@@ -1569,3 +1569,78 @@ build, so there is nowhere to report to in passing. Named here rather than half-
 not the held one, and that nothing reached the wire. `a_room_that_is_held_still_takes_an_op`
 is its control, so the first cannot pass by refusing everything. Falsified: restoring
 `Ok(())` fails exactly the first, reporting `got Ok(())`, and leaves the other nine green.
+
+## ADR-0063 — roomnet: a dropped WebSocket is reopened, and the tick is the clock
+
+**Status**: accepted (2026-12-13)
+
+**Context.** `WsTransport::connect` opened one socket and that was the only socket it
+would ever have. The reader pump ended when the socket closed; the writer pump ended
+when its send failed; nothing opened another. A connection dies for reasons that say
+nothing about either end being wrong — a laptop sleeps, a wifi hands over, a proxy
+times an idle socket out — and after one of those a client went on appending to its
+own log, saw none of anybody else's work, and showed no sign of it. The previous
+entry (ADR-0062) named this as the next gap and named the reason the obvious signal
+would not do: `is_open` was `!outbound.is_closed()`, and an `UnboundedSender` closes
+only once its receiver is gone, so the answer was "nothing has failed to send yet".
+
+Upstream is no guide here. Hyperswarm reconnects by *rediscovering* a topic's peers
+and dialling again — the socket is incidental and a peer is a key — where a browser
+client has one relay named by a URL and nothing to discover. So this is ours to
+decide, and the ADR exists for that reason.
+
+**Decision.**
+
+1. **The queues are stable and the socket is not.** The channels a driver talks to
+   are made once, in `connect`, and each socket's pumps are attached to them. So
+   `dispatch` and `drain_inbound` never learn that a socket was replaced and nothing
+   above the transport holds a handle that goes stale.
+
+2. **The outbound receiver is parked, not dropped.** Whichever way a writer pump
+   ends it puts its receiver back for the next one. Dropping it would close the
+   stable `outbound` sender for good, so every `dispatch` after the first outage
+   would go nowhere while everything else looked mended — the worst available
+   failure, being silent.
+
+3. **Backoff is counted in the caller's ticks and never slept.** `drain_inbound` is
+   called once a tick by a driver, so that is where an outage is noticed and where
+   the wait is counted. 1, 2, 4 … 64 ticks, capped. There is no timer in this layer
+   and acquiring one would mean a browser timer dependency on `wasm32` and a second
+   notion of time beside the loop that already drives every room. What a tick is
+   worth is the caller's business, and saying so is more honest than naming seconds
+   this layer cannot measure.
+
+4. **`is_open` answers about the socket.** It is an `AtomicBool` set by whichever
+   pump sees its socket end — the real signal, available before anything is sent, and
+   the one reconnection is driven by. `failed_attempts` is beside it, because "in
+   trouble" and "down" are different facts and a frame showing both can tell a blip
+   from an outage.
+
+5. **What piled up during the outage is discarded when a socket attaches.** An advert
+   is a statement about *now*; a ten-minute outage would otherwise flush hundreds of
+   stale ones at once, all saying what the next tick says again. What carries an
+   author's work across an outage is **the log**, which is the whole reason
+   reconnecting is sufficient: an entry appended with no socket is in the log, the log
+   is the room's advert, and the first sync after the socket returns hands the peer
+   what it lacks.
+
+6. **`connect_once` is kept** for a caller asserting on one connection's own
+   behaviour — that a server sees a client go, say — which a transport quietly
+   opening another would make untestable.
+
+**Consequences.**
+- A client that sleeps and wakes rejoins by itself, and its accumulated work
+  replicates with no further mechanism.
+- A caller that never ticks never reconnects. That is correct — a transport nobody
+  is driving has nobody to deliver to — but it does mean the reconnection is as alive
+  as the tick loop and no more.
+- The backoff's wall-clock is unspecified by design, so two callers ticking at
+  different rates wait different lengths of time. Said in the doc comment rather than
+  hidden.
+- A socket that dies between a tick's `keep_connected` and its `dispatch` still drops
+  that frame, as before. Nothing here makes `dispatch` reliable; the log and the
+  advert are what make it unnecessary that it should be.
+
+**Not done.** The `iroh` driver's own transport is untouched — a node's peers are
+discovered and dialled, which is a different question. Nothing reports the connection
+state upwards beyond these two accessors; carrying it to an author is the consumer's.

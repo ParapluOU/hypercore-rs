@@ -14,6 +14,41 @@
 //! (best-effort, never blocks or panics — a dead socket is dropped and the driver
 //! re-announces); `drain_inbound` drains what the reader has parsed so far.
 //!
+//! ## A dropped socket is reconnected, and the clock is the caller's ticks
+//!
+//! A connection dies for reasons that have nothing to do with either end being
+//! wrong — a laptop sleeps, a wifi hands over, a proxy times an idle socket out —
+//! and before this it died **once and for ever**: `connect` opened one socket, the
+//! reader task ended when it closed, and nothing opened another. A client went on
+//! appending to its own log, saw none of anybody else's work and showed no sign of
+//! it.
+//!
+//! The queues the driver talks to are therefore **stable** and the socket is not:
+//! [`WsTransport`]'s own channels are made once in `connect` and each socket's
+//! pumps are attached to them, so `dispatch` and `drain_inbound` never learn that
+//! a socket was replaced and nothing above this file holds a handle that goes
+//! stale. [`Attached`] is what the two pumps and the reconnector share; the writer
+//! **parks the outbound receiver back** when its socket ends, so the next socket's
+//! writer resumes the very queue the last one left rather than a fresh one whose
+//! sender is already closed.
+//!
+//! **Backoff is counted in the caller's ticks, not slept.** There is no timer here
+//! and no dependency on one: `wasm32` has no tokio clock, and a transport that
+//! reached for a browser timer would be a second notion of time beside the tick
+//! loop that already drives every room. So [`drain_inbound`] — which a driver calls
+//! once a tick — is where an outage is noticed and where an attempt is made, and
+//! how long the wait is depends on how fast the caller ticks, which is the honest
+//! answer: this layer does not know what a tick is worth.
+//!
+//! What a client **buffers** while it is away is its own log, which is the whole
+//! reason reconnecting is enough: an entry appended with no socket is in the log,
+//! the log is the room's advert, and the first sync after the socket is back hands
+//! the peer what it lacks. The frames that piled up in the outbound queue during
+//! the outage are therefore **discarded** when a socket attaches, not flushed: an
+//! advert is a statement about *now*, a ten-minute outage would otherwise flush
+//! hundreds of stale ones at once, and the next tick says the same thing again
+//! anyway.
+//!
 //! ## Wire frame
 //! `[room: 32][from: 32][wire::encode(SyncMessage)]`. Unlike the Iroh transport (whose
 //! `from` is the authenticated QUIC peer key), a WS frame carries the sender's declared
@@ -32,7 +67,9 @@
 //! client coming into a room when the operator set one. See [`frame`](crate::frame).
 
 use core::convert::Infallible;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use std::sync::Arc;
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use futures::{SinkExt, StreamExt};
 use tokio_tungstenite_wasm::Message;
@@ -55,59 +92,244 @@ fn spawn<F: core::future::Future<Output = ()> + 'static>(f: F) {
     wasm_bindgen_futures::spawn_local(f);
 }
 
+/// What a socket's two pumps and the reconnector share.
+///
+/// Three facts and no channel: whether a socket is pumping right now, how many
+/// attempts to open one have failed in a row, and whether an attempt is in
+/// flight. Everything a frame travels down is stable and lives on
+/// [`WsTransport`] itself — which is the point: a socket is replaceable and the
+/// queues the driver drains are not.
+#[derive(Debug, Default)]
+struct Attached {
+    /// A socket is attached and its pumps are running.
+    ///
+    /// Set by whichever pump notices its socket end, so it is true of the
+    /// **socket** and not of a send that has not been tried yet — which is what
+    /// `is_open` used to answer and why it was too weak to reconnect on: an
+    /// `UnboundedSender` only closes once its receiver is gone, so a laptop that
+    /// slept looked connected until something was sent.
+    live: AtomicBool,
+    /// Attempts that failed since the last one that worked. The wait before the
+    /// next is counted from it, and it is reset by the attempt that succeeds —
+    /// in the task, because only the task knows.
+    failures: AtomicU32,
+    /// An attempt is already running, so a tick does not start a second.
+    trying: AtomicBool,
+}
+
+/// The outbound receiver between sockets.
+///
+/// It is **parked rather than dropped** when a socket's writer ends, so the next
+/// socket's writer resumes the same queue: dropping it would close the
+/// `outbound` sender for good, and every `dispatch` after the first outage would
+/// go nowhere while `is_open` said nothing was wrong.
+type Parked = Arc<futures::lock::Mutex<Option<UnboundedReceiver<Vec<u8>>>>>;
+
 /// One WebSocket connection as a [`Transport`]. See the module docs.
 pub struct WsTransport {
     local_id: PeerId,
+    /// Where to reconnect to. Kept because a socket is replaceable; `None` turns
+    /// reconnection off, which is what a test of one connection's own behaviour
+    /// wants and what [`WsTransport::connect_once`] gives it.
+    url: Option<String>,
     outbound: UnboundedSender<Vec<u8>>,
     inbound: UnboundedReceiver<Inbound>,
     presence: UnboundedReceiver<(RoomId, Presence)>,
     signals: UnboundedReceiver<(RoomId, Signal)>,
+    /// The senders a new socket's reader is wired to: the same queues the driver
+    /// is already draining, so a reconnection is invisible above this file.
+    into: Pumps,
+    attached: Arc<Attached>,
+    parked: Parked,
+    /// Ticks since the last attempt was made.
+    since: u32,
+}
+
+/// The three queues a socket's reader feeds. Cloned per socket; the receiving
+/// ends never move.
+#[derive(Clone)]
+struct Pumps {
+    sync: UnboundedSender<Inbound>,
+    presence: UnboundedSender<(RoomId, Presence)>,
+    signals: UnboundedSender<(RoomId, Signal)>,
+}
+
+/// How many ticks to wait before the `n`th attempt after a failure.
+///
+/// Doubling, capped: 1, 2, 4 … 64 ticks. The cap is there because an outage can
+/// outlast any schedule and a client that has backed off to minutes is a client
+/// that will not notice the network coming back; 64 ticks is long enough not to
+/// hammer a server that is down and short enough that a laptop waking up
+/// reconnects while its owner is still looking at it.
+///
+/// **Ticks and not seconds.** What one is worth is the caller's business: this
+/// layer has no clock on either target and acquiring one would be a second
+/// notion of time beside the loop that already drives every room.
+fn wait_ticks(failures: u32) -> u32 {
+    const CAP: u32 = 64;
+    match failures {
+        0 => 1,
+        n if n >= 6 => CAP,
+        n => 1u32 << n,
+    }
+}
+
+/// Attach one socket's two pump tasks to the transport's stable queues.
+///
+/// Free rather than a method because it is what both the first connection and
+/// every reconnection do, and the reconnection does it from inside a spawned
+/// task that holds no `&mut WsTransport`.
+fn attach(socket: tokio_tungstenite_wasm::WebSocketStream, into: Pumps, attached: Arc<Attached>, parked: Parked, mut out_rx: UnboundedReceiver<Vec<u8>>) {
+    let (mut sink, mut stream) = socket.split();
+    attached.live.store(true, Ordering::Release);
+
+    // **What piled up while there was no socket is dropped here**, before the
+    // first send: an advert is a statement about now, so a flush of a long
+    // outage's worth of them would be hundreds of frames all saying something
+    // the next tick says again. The log is what buffers an author's work; this
+    // queue is not.
+    while let Ok(Some(_stale)) = out_rx.try_next() {}
+
+    let reading = attached.clone();
+    // Reader: socket → inbound (sync), presence or signal queue. Ends when the
+    // socket closes/errors, and says so, which is what a reconnection waits on.
+    spawn(async move {
+        while let Some(Ok(msg)) = stream.next().await {
+            if let Message::Binary(data) = msg {
+                // Receiver dropped ⇒ the transport is gone; stop reading.
+                let gone = match parse(&data) {
+                    Some(Frame::Sync(inb)) => into.sync.unbounded_send(inb).is_err(),
+                    Some(Frame::Presence { room, presence, .. }) => into.presence.unbounded_send((room, presence)).is_err(),
+                    Some(Frame::Signal { room, signal, .. }) => into.signals.unbounded_send((room, signal)).is_err(),
+                    None => false,
+                };
+                if gone {
+                    break;
+                }
+            }
+        }
+        reading.live.store(false, Ordering::Release);
+    });
+
+    // Writer: outbound queue → socket. Ends when the transport (out_tx) drops or
+    // the socket errors; a dropped transport closes the socket, so the server
+    // sees the client go (the read half alone would keep it open).
+    //
+    // However it ends it **parks the receiver back**, so the next socket's
+    // writer picks up this queue rather than a new one whose sender is already
+    // closed — which is what would make every `dispatch` after the first outage
+    // go nowhere.
+    spawn(async move {
+        let mut broke = false;
+        while let Some(frame) = out_rx.next().await {
+            if sink.send(frame.into()).await.is_err() {
+                broke = true;
+                break;
+            }
+        }
+        if !broke {
+            let _ = sink.close().await;
+        }
+        attached.live.store(false, Ordering::Release);
+        *parked.lock().await = Some(out_rx);
+    });
 }
 
 impl WsTransport {
     /// Open a WebSocket to `url` and start pumping. `local_id` is this endpoint's id,
     /// stamped as the `from` on every outbound frame so the peer can address replies.
+    ///
+    /// The socket is **reconnected** if it drops: see the module docs for why the
+    /// clock is the caller's ticks. [`connect_once`](Self::connect_once) is the
+    /// same connection without that.
     pub async fn connect(url: &str, local_id: PeerId) -> Result<Self, tokio_tungstenite_wasm::Error> {
-        let socket = tokio_tungstenite_wasm::connect(url).await?;
-        let (mut sink, mut stream) = socket.split();
+        Self::opened(url, local_id, true).await
+    }
 
-        let (out_tx, mut out_rx) = mpsc::unbounded::<Vec<u8>>();
+    /// Open a WebSocket that is **not** reconnected when it drops.
+    ///
+    /// For a caller that is asserting on what one connection does — that a
+    /// server sees a client go, say — where a transport quietly opening another
+    /// would make the claim untestable. A product client wants
+    /// [`connect`](Self::connect).
+    pub async fn connect_once(url: &str, local_id: PeerId) -> Result<Self, tokio_tungstenite_wasm::Error> {
+        Self::opened(url, local_id, false).await
+    }
+
+    async fn opened(url: &str, local_id: PeerId, again: bool) -> Result<Self, tokio_tungstenite_wasm::Error> {
+        let socket = tokio_tungstenite_wasm::connect(url).await?;
+
+        let (out_tx, out_rx) = mpsc::unbounded::<Vec<u8>>();
         let (in_tx, in_rx) = mpsc::unbounded::<Inbound>();
         let (presence_tx, presence_rx) = mpsc::unbounded::<(RoomId, Presence)>();
         let (signal_tx, signal_rx) = mpsc::unbounded::<(RoomId, Signal)>();
 
-        // Reader: socket → inbound (sync), presence or signal queue. Ends when the
-        // socket closes/errors.
+        let into = Pumps { sync: in_tx, presence: presence_tx, signals: signal_tx };
+        let attached = Arc::new(Attached::default());
+        let parked: Parked = Arc::new(futures::lock::Mutex::new(None));
+        attach(socket, into.clone(), attached.clone(), parked.clone(), out_rx);
+
+        Ok(Self {
+            local_id,
+            url: again.then(|| url.to_string()),
+            outbound: out_tx,
+            inbound: in_rx,
+            presence: presence_rx,
+            signals: signal_rx,
+            into,
+            attached,
+            parked,
+            since: 0,
+        })
+    }
+
+    /// Open another socket if the one we had is gone and enough ticks have
+    /// passed, and nothing otherwise.
+    ///
+    /// Called from [`drain_inbound`](Transport::drain_inbound), which a driver
+    /// calls once a tick: this is where an outage is noticed and where the wait
+    /// between attempts is counted, because there is no clock here on either
+    /// target. Cheap when nothing is wrong — two atomic loads.
+    fn keep_connected(&mut self) {
+        let Some(url) = self.url.clone() else { return };
+        if self.attached.live.load(Ordering::Acquire) {
+            self.since = 0;
+            return;
+        }
+        if self.attached.trying.load(Ordering::Acquire) {
+            return;
+        }
+        self.since += 1;
+        if self.since < wait_ticks(self.attached.failures.load(Ordering::Acquire)) {
+            return;
+        }
+        self.since = 0;
+        self.attached.trying.store(true, Ordering::Release);
+        let (into, attached, parked) = (self.into.clone(), self.attached.clone(), self.parked.clone());
         spawn(async move {
-            while let Some(Ok(msg)) = stream.next().await {
-                if let Message::Binary(data) = msg {
-                    // Receiver dropped ⇒ the transport is gone; stop reading.
-                    let gone = match parse(&data) {
-                        Some(Frame::Sync(inb)) => in_tx.unbounded_send(inb).is_err(),
-                        Some(Frame::Presence { room, presence, .. }) => presence_tx.unbounded_send((room, presence)).is_err(),
-                        Some(Frame::Signal { room, signal, .. }) => signal_tx.unbounded_send((room, signal)).is_err(),
-                        None => false,
-                    };
-                    if gone {
-                        break;
-                    }
+            // The writer of the socket that just died parks the queue as it
+            // ends, which may not have happened yet. Nothing can be sent down a
+            // socket without it, so this attempt stands down and the next tick
+            // tries again — **and it is not counted as a failure**, because
+            // nothing was attempted: counting it would back the client off for
+            // a race inside this file.
+            let Some(out_rx) = parked.lock().await.take() else {
+                attached.trying.store(false, Ordering::Release);
+                return;
+            };
+            match tokio_tungstenite_wasm::connect(&url).await {
+                Ok(socket) => {
+                    attached.failures.store(0, Ordering::Release);
+                    attach(socket, into, attached.clone(), parked, out_rx);
+                }
+                Err(_) => {
+                    // Put it back for the next attempt, and count this one.
+                    *parked.lock().await = Some(out_rx);
+                    attached.failures.fetch_add(1, Ordering::AcqRel);
                 }
             }
+            attached.trying.store(false, Ordering::Release);
         });
-
-        // Writer: outbound queue → socket. Ends when the transport (out_tx) drops or
-        // the socket errors; a dropped transport closes the socket, so the server
-        // sees the client go (the read half alone would keep it open).
-        spawn(async move {
-            while let Some(frame) = out_rx.next().await {
-                if sink.send(frame.into()).await.is_err() {
-                    return;
-                }
-            }
-            let _ = sink.close().await;
-        });
-
-        Ok(Self { local_id, outbound: out_tx, inbound: in_rx, presence: presence_rx, signals: signal_rx })
     }
 
     /// Tell the server what this client shows in `room` now (or that a peer of it left).
@@ -142,9 +364,34 @@ impl WsTransport {
         v
     }
 
-    /// Whether the connection is still open (its reader still running).
+    /// Whether a socket is attached and pumping **right now**.
+    ///
+    /// This used to be `!outbound.is_closed()`, which is a different and weaker
+    /// question: an `UnboundedSender` closes only once its receiver is gone, and
+    /// the receiver is held by the writer pump, so the answer was "nothing has
+    /// failed to send yet" and a laptop that had slept read as connected. It is
+    /// the socket's own state now, set by whichever pump sees its socket end,
+    /// which is what makes it usable as the signal to reconnect on — and what a
+    /// frame can honestly show an author.
     pub fn is_open(&self) -> bool {
-        !self.outbound.is_closed()
+        self.attached.live.load(Ordering::Acquire)
+    }
+
+    /// How many attempts to reopen the socket have failed since the last one
+    /// that worked.
+    ///
+    /// Nought while all is well **and** while the first attempt after a drop is
+    /// still outstanding, so it is "this connection is in trouble" and not "this
+    /// connection is down" — [`is_open`](Self::is_open) is that one. A frame
+    /// showing both can tell a blip from an outage, which is the distinction an
+    /// author cares about.
+    pub fn failed_attempts(&self) -> u32 {
+        self.attached.failures.load(Ordering::Acquire)
+    }
+
+    /// Whether this transport reopens its socket when it drops.
+    pub fn reconnects(&self) -> bool {
+        self.url.is_some()
     }
 }
 
@@ -173,6 +420,11 @@ impl Transport for WsTransport {
     }
 
     fn drain_inbound(&mut self) -> Vec<Inbound> {
+        // **The tick is the clock.** A driver calls this once a tick, so this is
+        // where a dropped socket is noticed and where the wait between attempts
+        // to reopen it is counted — there being no timer on either target. It
+        // costs two atomic loads when nothing is wrong.
+        self.keep_connected();
         let mut v = Vec::new();
         // `try_next`: Ok(Some) = a frame, Ok(None) = closed, Err = empty-for-now.
         while let Ok(Some(inb)) = self.inbound.try_next() {
@@ -849,6 +1101,156 @@ mod tests {
                 },
             }
         }
+    }
+
+    /// The wait between attempts to reopen a socket: doubling, and capped.
+    ///
+    /// A pure test and so one that **always runs**, which matters in a file
+    /// whose socket tests are all `#[ignore]`d for the sandbox: without it
+    /// nothing would assert anything about reconnection in an ordinary
+    /// `cargo test`, and a schedule nobody checks is a schedule that can be
+    /// changed to nonsense by a typo.
+    #[test]
+    fn the_wait_between_attempts_doubles_and_is_capped() {
+        // The first attempt after a drop is made on the **next tick**, not after
+        // a wait: a socket most often dies and comes straight back (a wifi
+        // handover), and making the common case wait is what a backoff is for
+        // avoiding, not for imposing.
+        assert_eq!(wait_ticks(0), 1);
+        assert_eq!(wait_ticks(1), 2);
+        assert_eq!(wait_ticks(2), 4);
+        assert_eq!(wait_ticks(3), 8);
+        assert_eq!(wait_ticks(4), 16);
+        assert_eq!(wait_ticks(5), 32);
+        // Capped from here on, and it must **stay** capped however long the
+        // outage: a client backed off to hours is a client that will not notice
+        // the network coming back, and `1 << n` overflows at 32 — this is the
+        // assertion that the cap is a cap and not merely a large number.
+        assert_eq!(wait_ticks(6), 64);
+        assert_eq!(wait_ticks(7), 64);
+        assert_eq!(wait_ticks(1_000), 64);
+        assert_eq!(wait_ticks(u32::MAX), 64, "no overflow, however long it has been down");
+    }
+
+    /// **A dropped socket is reopened, and the queue survives it.**
+    ///
+    /// Before this a connection died once and for ever: `connect` opened one
+    /// socket, the reader ended when it closed, and nothing opened another — so
+    /// a laptop that slept went on appending to its own log, saw nobody else's
+    /// work and showed no sign of it.
+    ///
+    /// The test kills the relay under a connected client, ticks until the client
+    /// knows (which is the half `is_open` could not answer before: an
+    /// `UnboundedSender` closes only when its receiver is gone, so the old
+    /// answer was "nothing has failed to send yet"), brings a relay back on the
+    /// **same address**, and ticks until a frame flows again. The last part is
+    /// the one that matters: it is what proves the outbound receiver was
+    /// **parked and not dropped** — had it been dropped, `outbound` would be
+    /// closed for good and every `dispatch` after the outage would go nowhere
+    /// while everything else about the transport looked mended.
+    ///
+    /// `#[ignore]`d for the same reason as every other socket test in this file:
+    /// it binds a local TCP port, which a restricted sandbox denies. It is not
+    /// hiding a gap — it is run and green outside one.
+    #[tokio::test]
+    #[ignore = "binds a local TCP port; run outside a restricted sandbox"]
+    async fn a_dropped_socket_is_reopened_and_the_queue_survives_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}");
+
+        // One relay, two clients: the second is how we see a frame arrive.
+        let first = tokio::spawn(relay_two(listener));
+        let mut a = WsTransport::connect(&url, [1u8; 32]).await.unwrap();
+        let mut b = WsTransport::connect(&url, [2u8; 32]).await.unwrap();
+        assert!(a.is_open(), "a fresh socket is open");
+        assert!(a.reconnects(), "and `connect` reconnects");
+
+        let room: RoomId = [9u8; 32];
+        let have = |n| Outbound { to: Fanout::Gossip, msg: SyncMessage::Have { writer: [1u8; 32], length: n } };
+        a.dispatch(room, have(7)).unwrap();
+        assert_eq!(wait_for_inbound(&mut b).await.len(), 1, "the first socket carries a frame");
+
+        // Kill the relay. Both clients' sockets end; `b` is dropped with it,
+        // since what is being asserted is `a`'s own recovery.
+        first.abort();
+        drop(b);
+        for _ in 0..200 {
+            a.drain_inbound();
+            if !a.is_open() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!a.is_open(), "the client knows its socket is gone");
+
+        // Anything written while it is away is enqueued and then **discarded**
+        // when a socket attaches: an advert is a statement about now. What
+        // carries an author's work across an outage is the log, not this queue.
+        a.dispatch(room, have(11)).unwrap();
+
+        // A relay comes back on the same address.
+        let again = TcpListener::bind(addr).await.expect("the address is free again");
+        let second = tokio::spawn(relay_two(again));
+        let mut c = WsTransport::connect(&url, [3u8; 32]).await.unwrap();
+
+        for _ in 0..400 {
+            a.drain_inbound();
+            if a.is_open() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(a.is_open(), "the socket was reopened without anybody asking");
+        assert_eq!(a.failed_attempts(), 0, "and the failure count is back to nought");
+
+        // **The claim the whole thing rests on**: `dispatch` still reaches the
+        // wire. The sender was never replaced, so this only works because the
+        // receiver was parked for the next writer rather than dropped.
+        a.dispatch(room, have(13)).unwrap();
+        let got = wait_for_inbound(&mut c).await;
+        assert_eq!(got.len(), 1, "exactly one frame — the stale one was discarded, not flushed");
+        match &got[0].msg {
+            SyncMessage::Have { length, .. } => assert_eq!(*length, 13, "and it is the one written after the socket came back"),
+            other => panic!("wrong message decoded: {other:?}"),
+        }
+        second.abort();
+    }
+
+    /// `connect_once` does **not** reopen its socket, which is what a test of one
+    /// connection's own behaviour needs: a transport quietly opening another
+    /// would make "the server sees the client go" untestable.
+    #[tokio::test]
+    #[ignore = "binds a local TCP port; run outside a restricted sandbox"]
+    async fn a_connection_opened_once_is_not_reopened() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}");
+        let relay = tokio::spawn(relay_two(listener));
+        let mut a = WsTransport::connect_once(&url, [1u8; 32]).await.unwrap();
+        let b = WsTransport::connect_once(&url, [2u8; 32]).await.unwrap();
+        assert!(!a.reconnects(), "`connect_once` says so of itself");
+
+        relay.abort();
+        drop(b);
+        for _ in 0..200 {
+            a.drain_inbound();
+            if !a.is_open() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!a.is_open(), "the socket is gone");
+
+        // A relay comes back and nothing happens, however long it is ticked.
+        let again = TcpListener::bind(addr).await.unwrap();
+        let second = tokio::spawn(relay_two(again));
+        for _ in 0..100 {
+            a.drain_inbound();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!a.is_open(), "and it stays gone: nothing reopened it");
+        second.abort();
     }
 
     async fn wait_for_inbound(t: &mut WsTransport) -> Vec<Inbound> {

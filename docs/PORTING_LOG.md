@@ -2429,3 +2429,51 @@ record, and dials by key land on the wrong one.
   a returning socket is all that is needed for accumulated work to replicate — so the gap is
   the return itself, and `is_open` (which only turns false after a failed *send*) is too weak
   a signal to drive it.
+
+## roomnet: a dropped WebSocket is reopened, and the tick is the clock (ADR-0063)
+
+**What**
+- `WsTransport` reconnects. The channels a driver talks to are made once and each socket's
+  two pumps are attached to them, so `dispatch`/`drain_inbound` never learn a socket was
+  replaced; `Attached` is the shared state (live, failures, an attempt in flight) and the
+  outbound receiver is **parked** by whichever writer ends so the next one resumes the same
+  queue.
+- `is_open` answers about the **socket** now, not about whether a send has failed yet.
+  `failed_attempts` and `reconnects` are beside it. `connect_once` is the non-reconnecting
+  connection, for tests of one connection's own behaviour.
+- Backoff is 1, 2, 4 … 64 **ticks**, counted in `drain_inbound`, capped and overflow-free.
+- Three tests: the schedule (pure, so it runs in an ordinary `cargo test` — every other
+  socket test in this file is `#[ignore]`d for the sandbox), a relay killed under a connected
+  client and brought back on the same address, and `connect_once` staying down.
+
+**Decisions**
+- The hardest one is what *not* to buffer. The outbound queue is **discarded** when a socket
+  attaches rather than flushed: an advert is a statement about now and a long outage's worth
+  of them all say what the next tick says again. What carries an author's work across an
+  outage is the log — an entry appended with no socket is in the log, the log is the advert,
+  the first sync hands the peer what it lacks — which is why reconnecting is *sufficient* and
+  not merely helpful. Getting that the wrong way round would have meant a second buffer
+  beside the log, with nothing to reconcile the two.
+- Ticks and not seconds, because `wasm32` has no tokio clock and a browser timer would be a
+  second notion of time beside the loop that already drives every room. The cost — two
+  callers ticking at different rates wait different lengths — is stated in the doc comment.
+- Parking rather than dropping the receiver is the whole of why `dispatch` still works after
+  an outage, and it is invisible: the sender is never replaced, so a dropped receiver would
+  leave every method answering as if all were well.
+
+**Lessons**
+- A predicate can be *true* and still be the wrong question. `is_open` was not broken — it
+  answered "has a send failed" correctly — and reading it as "is the socket up" is what made
+  reconnection look like it needed no signal. Moved to `docs/LESSONS.md`.
+
+**Didn't**
+- Touch the `iroh` transport: a node's peers are discovered and dialled by key, so a URL to
+  reopen is not the shape of that problem at all.
+- Report the connection state upwards. The two accessors exist and this crate has no
+  consumer-facing frame; carrying "you are offline" to an author is the consumer's, and in
+  Pubbin's case it has no reader yet.
+
+**Next**
+- The consumer half: `Unsaved` and the connection state both have zero readers in Pubbin, so
+  an author is still not told that their work is not leaving the machine. That is a frame
+  question, not a transport one.
