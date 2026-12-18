@@ -56,6 +56,13 @@ iroh = ["dep:iroh", "dep:iroh-gossip", "dep:tokio", "dep:futures-lite"]
 # WebSocket transport: browser client (`WsTransport`, native+wasm) + native server
 # (`WsServerTransport`, gated `not(wasm32)`). Sans-Iroh; the client half is wasm-clean.
 ws = ["dep:tokio-tungstenite-wasm", "dep:futures", "dep:tokio", "dep:wasm-bindgen-futures", "dep:tokio-tungstenite"]
+# `wss://` for the `ws` client. Without this the native client speaks plain WS only
+# and a TLS URL fails at connect — the wasm client is unaffected either way, because
+# there the socket is the browser's own and TLS is the browser's business. Webpki
+# roots rather than the platform's: a relay's certificate is a public one, and
+# depending on the host's trust store would make the same binary connect or not
+# depending on where it runs.
+ws-tls = ["ws", "tokio-tungstenite-wasm/rustls-tls-webpki-roots"]
 
 [[example]]
 name = "chat_room"
