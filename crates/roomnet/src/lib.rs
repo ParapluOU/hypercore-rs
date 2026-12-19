@@ -79,7 +79,7 @@ pub use native::{run_server, Answer, Command, DriverOpts, IrohConfig, IrohTransp
 pub use ws::WsTransport;
 
 #[cfg(all(feature = "ws", not(target_arch = "wasm32")))]
-pub use ws::{PresenceEvent, PresenceHub, WsServerTransport};
+pub use ws::{ws_bytes, Connections, PresenceEvent, PresenceHub, WsServerTransport};
 
 #[cfg(test)]
 mod driver_tests;

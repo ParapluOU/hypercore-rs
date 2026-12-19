@@ -806,18 +806,211 @@ mod server {
         }
     }
 
+    /// Everything a server needs to serve ONE connection, minus the connection: the
+    /// table of who is reachable down which outbound queue, the rooms seen, who is
+    /// present, the presence hub, and the inbound sender into the driver.
+    ///
+    /// Cheap to clone and `Send`, so an acceptor loop — whoever owns it — can hand each
+    /// socket it accepts to [`attach`](Self::attach) without roomnet owning the
+    /// listener. That is the whole point of the type: see the note on
+    /// [`WsServerTransport::new`].
+    #[derive(Clone)]
+    pub struct Connections {
+        conns: Conns,
+        seen: Seen,
+        present: Present,
+        presence: PresenceHub,
+        inbound: UnboundedSender<Inbound>,
+        next_conn: Arc<AtomicU64>,
+    }
+
+    impl Connections {
+        /// Serve one already-upgraded socket, as a pair of background tasks: its
+        /// outbound queue into the sink, and its frames out of the stream.
+        ///
+        /// The seam is `Vec<u8>` and NOT a WebSocket library's message type, which is
+        /// deliberate and is the reason this is usable at all. roomnet is the log
+        /// substrate; which library performed the upgrade is not its business, and a
+        /// message-typed seam would bind every caller to the exact `tungstenite`
+        /// version this crate happens to resolve — an incompatibility that surfaces as
+        /// two identically-named `Message` types and an error that reads like nonsense.
+        /// Frames are already bytes on the wire (`[room: 32][from: 32]...`), so nothing
+        /// is lost by saying so.
+        pub fn attach<S>(&self, socket: S)
+        where
+            S: futures::Sink<Vec<u8>> + futures::Stream<Item = Vec<u8>> + Send + Unpin + 'static,
+            <S as futures::Sink<Vec<u8>>>::Error: Send,
+        {
+            self.attach_with(socket, None)
+        }
+
+        /// [`attach`](Self::attach), with the connection's admission: what the holder
+        /// of `grant` may do is asked once per room, the first time the connection
+        /// frames to it (see [`admission`](crate::admission)). `None` admits
+        /// everything, which is what a host that gates its own route wants — it has
+        /// already decided, at the upgrade, who this is.
+        pub fn attach_with<S>(&self, socket: S, admitted: Option<(Arc<dyn Admission>, Grant)>)
+        where
+            S: futures::Sink<Vec<u8>> + futures::Stream<Item = Vec<u8>> + Send + Unpin + 'static,
+            <S as futures::Sink<Vec<u8>>>::Error: Send,
+        {
+            let (mut sink, mut stream) = socket.split();
+            let (out_tx, mut out_rx) = mpsc::unbounded::<Vec<u8>>();
+            let conn: ConnId = self.next_conn.fetch_add(1, Ordering::Relaxed);
+
+            // Writer: this connection's outbound queue → socket.
+            tokio::spawn(async move {
+                while let Some(frame) = out_rx.next().await {
+                    if sink.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            // Reader: socket → learn the peer id (first frame) → register this
+            // connection's outbound channel → record the room → forward the frame
+            // (sync to the driver; presence to the hub).
+            let conns_conn = self.conns.clone();
+            let seen_conn = self.seen.clone();
+            let present_conn = self.present.clone();
+            let presence_conn = self.presence.clone();
+            let in_tx_conn = self.inbound.clone();
+            tokio::spawn(async move {
+                let mut registered: Option<PeerId> = None;
+                let mut rooms: HashSet<RoomId> = HashSet::new();
+                let mut access: HashMap<RoomId, Access> = HashMap::new();
+                while let Some(data) = stream.next().await {
+                    let Some(frame) = parse(&data) else { continue };
+                    let (room, from) = match &frame {
+                        Frame::Sync(inb) => (inb.room, inb.from),
+                        Frame::Presence { room, from, .. } | Frame::Signal { room, from, .. } => (*room, *from),
+                    };
+                    // What this connection may do in the room, decided once.
+                    if let Some((admission, grant)) = &admitted {
+                        let access = *access.entry(room).or_insert_with(|| admission.access(grant, &room));
+                        if !admits(access, &frame) {
+                            if access == Access::None {
+                                continue;
+                            }
+                            // A reader's block or advert: dropped, but it is in the room.
+                            if registered.is_none() {
+                                conns_conn.lock().unwrap().insert(from, out_tx.clone());
+                                registered = Some(from);
+                            }
+                            if rooms.insert(room) {
+                                present_conn.lock().unwrap().entry(room).or_default().insert(from);
+                                presence_conn.enter(conn, &out_tx, room);
+                            }
+                            continue;
+                        }
+                    }
+                    if registered.is_none() {
+                        conns_conn.lock().unwrap().insert(from, out_tx.clone());
+                        registered = Some(from);
+                    }
+                    if rooms.insert(room) {
+                        present_conn.lock().unwrap().entry(room).or_default().insert(from);
+                        presence_conn.enter(conn, &out_tx, room);
+                    }
+                    match frame {
+                        Frame::Sync(inb) => {
+                            // Record the room BEFORE forwarding, so a homeserver
+                            // polling `seen_rooms()` can host it before the driver
+                            // drains (and would otherwise drop) this frame.
+                            seen_conn.lock().unwrap().insert(room);
+                            if in_tx_conn.unbounded_send(inb).is_err() {
+                                break;
+                            }
+                        }
+                        Frame::Presence { presence, .. } => presence_conn.said(conn, room, presence),
+                        Frame::Signal { signal, .. } => presence_conn.signalled(conn, room, signal),
+                    }
+                }
+                // Gone: no longer a client to relay to, nor present in its rooms.
+                presence_conn.left(conn, &rooms);
+                if let Some(peer) = registered {
+                    let mut conns = conns_conn.lock().unwrap();
+                    if conns.get(&peer).is_some_and(|tx| tx.same_receiver(&out_tx)) {
+                        conns.remove(&peer);
+                    }
+                    let mut present = present_conn.lock().unwrap();
+                    for room in rooms {
+                        if let Some(peers) = present.get_mut(&room) {
+                            peers.remove(&peer);
+                            if peers.is_empty() {
+                                present.remove(&room);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// Adapt a `tokio-tungstenite` socket to [`Connections::attach`]'s byte seam:
+    /// binary messages through, everything else (text, ping, pong, close) dropped, as
+    /// the reader did when it owned the message type.
+    pub fn ws_bytes<S>(ws: tokio_tungstenite::WebSocketStream<S>) -> impl futures::Sink<Vec<u8>, Error = tokio_tungstenite::tungstenite::Error> + futures::Stream<Item = Vec<u8>> + Send + Unpin
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        ws.with(|frame: Vec<u8>| std::future::ready(Ok(TMessage::Binary(frame.into()))))
+            .filter_map(|msg| std::future::ready(match msg {
+                Ok(TMessage::Binary(data)) => Some(data.to_vec()),
+                _ => None,
+            }))
+    }
+
     /// A native WebSocket server transport. See the type-level docs above the module.
     pub struct WsServerTransport {
         local_id: PeerId,
-        local_addr: std::net::SocketAddr,
+        local_addr: Option<std::net::SocketAddr>,
         conns: Conns,
         seen: Seen,
         present: Present,
         presence: PresenceHub,
         inbound: UnboundedReceiver<Inbound>,
+        connections: Connections,
     }
 
     impl WsServerTransport {
+        /// A server that accepts nothing by itself. Take [`connections`](Self::connections)
+        /// and hand it every socket you accept.
+        ///
+        /// This exists because acquiring a connection and speaking roomnet over one are
+        /// different jobs with different owners. A node that already runs an HTTP server
+        /// wants the upgrade to happen on a route it controls — same port, same
+        /// authentication, same deployment — and a transport that insists on binding its
+        /// own `TcpListener` forces that node to proxy itself, which is a second socket
+        /// and an extra encode/decode per frame per direction for nothing.
+        /// [`bind`](Self::bind) is this plus a listener, and stays for the case where
+        /// there is no host to mount on.
+        pub fn new(local_id: PeerId) -> Self {
+            Self::at(local_id, None)
+        }
+
+        fn at(local_id: PeerId, local_addr: Option<std::net::SocketAddr>) -> Self {
+            let conns: Conns = Arc::new(Mutex::new(HashMap::new()));
+            let seen: Seen = Arc::new(Mutex::new(HashSet::new()));
+            let present: Present = Arc::new(Mutex::new(HashMap::new()));
+            let presence = PresenceHub { local_id, hub: Arc::new(Mutex::new(Hub::default())) };
+            let (in_tx, in_rx) = mpsc::unbounded::<Inbound>();
+            let connections = Connections {
+                conns: conns.clone(),
+                seen: seen.clone(),
+                present: present.clone(),
+                presence: presence.clone(),
+                inbound: in_tx,
+                next_conn: Arc::new(AtomicU64::new(0)),
+            };
+            Self { local_id, local_addr, conns, seen, present, presence, inbound: in_rx, connections }
+        }
+
+        /// The handle an acceptor hands each accepted socket to. Clone it freely.
+        pub fn connections(&self) -> Connections {
+            self.connections.clone()
+        }
+
         /// Bind `addr` and start accepting client connections in the background.
         /// `local_id` is this node's id, stamped as `from` on every outbound frame.
         /// Pass a `:0` port to bind an ephemeral one; read it back via [`local_addr`](Self::local_addr).
@@ -842,17 +1035,8 @@ mod server {
         ) -> std::io::Result<Self> {
             let listener = TcpListener::bind(addr).await?;
             let local_addr = listener.local_addr()?;
-            let conns: Conns = Arc::new(Mutex::new(HashMap::new()));
-            let seen: Seen = Arc::new(Mutex::new(HashSet::new()));
-            let present: Present = Arc::new(Mutex::new(HashMap::new()));
-            let presence = PresenceHub { local_id, hub: Arc::new(Mutex::new(Hub::default())) };
-            let (in_tx, in_rx) = mpsc::unbounded::<Inbound>();
-
-            let conns_accept = conns.clone();
-            let seen_accept = seen.clone();
-            let present_accept = present.clone();
-            let presence_accept = presence.clone();
-            let next_conn = Arc::new(AtomicU64::new(0));
+            let server = Self::at(local_id, Some(local_addr));
+            let connections = server.connections();
             tokio::spawn(async move {
                 loop {
                     let Ok((tcp, _)) = listener.accept().await else { break };
@@ -874,105 +1058,16 @@ mod server {
                     };
                     let Ok(ws) = accept_hdr_async(tcp, admit).await else { continue };
                     let admitted = admission.clone().zip(grant);
-                    let (mut sink, mut stream) = ws.split();
-                    let (out_tx, mut out_rx) = mpsc::unbounded::<Vec<u8>>();
-                    let conn: ConnId = next_conn.fetch_add(1, Ordering::Relaxed);
-
-                    // Writer: this connection's outbound queue → socket.
-                    tokio::spawn(async move {
-                        while let Some(frame) = out_rx.next().await {
-                            if sink.send(TMessage::Binary(frame.into())).await.is_err() {
-                                break;
-                            }
-                        }
-                    });
-
-                    // Reader: socket → learn the peer id (first frame) → register this
-                    // connection's outbound channel → record the room → forward the frame
-                    // (sync to the driver; presence to the hub).
-                    let conns_conn = conns_accept.clone();
-                    let seen_conn = seen_accept.clone();
-                    let present_conn = present_accept.clone();
-                    let presence_conn = presence_accept.clone();
-                    let in_tx_conn = in_tx.clone();
-                    tokio::spawn(async move {
-                        let mut registered: Option<PeerId> = None;
-                        let mut rooms: HashSet<RoomId> = HashSet::new();
-                        let mut access: HashMap<RoomId, Access> = HashMap::new();
-                        while let Some(Ok(msg)) = stream.next().await {
-                            let TMessage::Binary(data) = msg else { continue };
-                            let Some(frame) = parse(&data) else { continue };
-                            let (room, from) = match &frame {
-                                Frame::Sync(inb) => (inb.room, inb.from),
-                                Frame::Presence { room, from, .. } | Frame::Signal { room, from, .. } => (*room, *from),
-                            };
-                            // What this connection may do in the room, decided once.
-                            if let Some((admission, grant)) = &admitted {
-                                let access = *access.entry(room).or_insert_with(|| admission.access(grant, &room));
-                                if !admits(access, &frame) {
-                                    if access == Access::None {
-                                        continue;
-                                    }
-                                    // A reader's block or advert: dropped, but it is in the room.
-                                    if registered.is_none() {
-                                        conns_conn.lock().unwrap().insert(from, out_tx.clone());
-                                        registered = Some(from);
-                                    }
-                                    if rooms.insert(room) {
-                                        present_conn.lock().unwrap().entry(room).or_default().insert(from);
-                                        presence_conn.enter(conn, &out_tx, room);
-                                    }
-                                    continue;
-                                }
-                            }
-                            if registered.is_none() {
-                                conns_conn.lock().unwrap().insert(from, out_tx.clone());
-                                registered = Some(from);
-                            }
-                            if rooms.insert(room) {
-                                present_conn.lock().unwrap().entry(room).or_default().insert(from);
-                                presence_conn.enter(conn, &out_tx, room);
-                            }
-                            match frame {
-                                Frame::Sync(inb) => {
-                                    // Record the room BEFORE forwarding, so a homeserver
-                                    // polling `seen_rooms()` can host it before the driver
-                                    // drains (and would otherwise drop) this frame.
-                                    seen_conn.lock().unwrap().insert(room);
-                                    if in_tx_conn.unbounded_send(inb).is_err() {
-                                        break;
-                                    }
-                                }
-                                Frame::Presence { presence, .. } => presence_conn.said(conn, room, presence),
-                                Frame::Signal { signal, .. } => presence_conn.signalled(conn, room, signal),
-                            }
-                        }
-                        // Gone: no longer a client to relay to, nor present in its rooms.
-                        presence_conn.left(conn, &rooms);
-                        if let Some(peer) = registered {
-                            let mut conns = conns_conn.lock().unwrap();
-                            if conns.get(&peer).is_some_and(|tx| tx.same_receiver(&out_tx)) {
-                                conns.remove(&peer);
-                            }
-                            let mut present = present_conn.lock().unwrap();
-                            for room in rooms {
-                                if let Some(peers) = present.get_mut(&room) {
-                                    peers.remove(&peer);
-                                    if peers.is_empty() {
-                                        present.remove(&room);
-                                    }
-                                }
-                            }
-                        }
-                    });
+                    connections.attach_with(ws_bytes(ws), admitted);
                 }
             });
-
-            Ok(Self { local_id, local_addr, conns, seen, present, presence, inbound: in_rx })
+            Ok(server)
         }
 
-        /// The address the server is bound to (resolves a `:0` request to a real port).
-        pub fn local_addr(&self) -> std::net::SocketAddr {
+        /// The address the server is bound to (resolves a `:0` request to a real port),
+        /// or `None` for one built with [`new`](Self::new), which binds nothing and is
+        /// reached through whatever its host mounted it on.
+        pub fn local_addr(&self) -> Option<std::net::SocketAddr> {
             self.local_addr
         }
 
@@ -1042,7 +1137,7 @@ mod server {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use server::{PresenceEvent, PresenceHub, WsServerTransport};
+pub use server::{ws_bytes, Connections, PresenceEvent, PresenceHub, WsServerTransport};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
@@ -1264,6 +1359,93 @@ mod tests {
         Vec::new()
     }
 
+    /// A connection the server never accepted still reaches the driver: `new` binds no
+    /// listener, and a socket handed to `attach` is served exactly as an accepted one is.
+    ///
+    /// Not `#[ignore]`d, and that is the point — it binds nothing, so the capability this
+    /// whole split exists for is the one piece of the server path a restricted sandbox
+    /// CAN prove. There is no WebSocket here either: the seam is bytes, so a pair of
+    /// channels is a complete client.
+    #[tokio::test]
+    async fn a_socket_the_server_never_accepted_is_served_all_the_same() {
+        use futures::channel::mpsc;
+
+        let mut server = WsServerTransport::new([7u8; 32]);
+        assert!(server.local_addr().is_none(), "new() binds nothing to have an address of");
+
+        // The two halves of one socket, from the server's point of view: what it reads,
+        // and what it writes. No listener, no upgrade, no tungstenite.
+        let (mut client_writes, server_reads) = mpsc::unbounded::<Vec<u8>>();
+        let (server_writes, mut client_reads) = mpsc::unbounded::<Vec<u8>>();
+        let socket = server_writes.sink_map_err(|e| -> std::io::Error { std::io::Error::other(e) }).with(|frame: Vec<u8>| std::future::ready(Ok::<_, std::io::Error>(frame)));
+        server.connections().attach(DuplexOf { sink: Box::pin(socket), stream: Box::pin(server_reads) });
+
+        let room: RoomId = [4u8; 32];
+        client_writes
+            .send(sync_frame(&room, &[1u8; 32], &SyncMessage::Have { writer: [1u8; 32], length: 3 }))
+            .await
+            .unwrap();
+
+        // It arrives in the driver's inbound queue, with its room and sender intact.
+        let mut got = Vec::new();
+        for _ in 0..100 {
+            got = server.drain_inbound();
+            if !got.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(got.len(), 1, "the frame reached the driver through an attached socket");
+        assert_eq!(got[0].room, room, "room id survives");
+        assert_eq!(got[0].from, [1u8; 32], "sender id survives");
+
+        // And the reverse: a dispatch reaches that connection, so the socket is a full
+        // member of the server's connection table rather than read-only.
+        server
+            .dispatch(room, Outbound { to: Fanout::Peer([1u8; 32]), msg: SyncMessage::Have { writer: [7u8; 32], length: 1 } })
+            .unwrap();
+        let back = tokio::time::timeout(std::time::Duration::from_secs(5), client_reads.next())
+            .await
+            .expect("the server wrote back within the timeout")
+            .expect("the socket is still open");
+        let frame = parse(&back).expect("what came back is a roomnet frame");
+        match frame {
+            Frame::Sync(inb) => assert_eq!(inb.from, [7u8; 32], "stamped with the server's own id"),
+            other => panic!("wrong frame kind came back: {other:?}"),
+        }
+    }
+
+    /// A `Sink` and a `Stream` that were never one object, made into the single duplex
+    /// [`Connections::attach`] asks for. Exists only here: real callers hand over a
+    /// socket that is already both.
+    struct DuplexOf {
+        sink: std::pin::Pin<Box<dyn futures::Sink<Vec<u8>, Error = std::io::Error> + Send>>,
+        stream: std::pin::Pin<Box<dyn futures::Stream<Item = Vec<u8>> + Send>>,
+    }
+
+    impl futures::Sink<Vec<u8>> for DuplexOf {
+        type Error = std::io::Error;
+        fn poll_ready(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            self.sink.as_mut().poll_ready(cx)
+        }
+        fn start_send(mut self: std::pin::Pin<&mut Self>, item: Vec<u8>) -> Result<(), Self::Error> {
+            self.sink.as_mut().start_send(item)
+        }
+        fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            self.sink.as_mut().poll_flush(cx)
+        }
+        fn poll_close(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            self.sink.as_mut().poll_close(cx)
+        }
+    }
+
+    impl futures::Stream for DuplexOf {
+        type Item = Vec<u8>;
+        fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+            self.stream.as_mut().poll_next(cx)
+        }
+    }
+
     /// A frame dispatched on one `WsTransport` arrives, intact (room + from + message),
     /// on another connected to the same relay — the browser↔homeserver round trip over a
     /// REAL WebSocket.
@@ -1318,7 +1500,7 @@ mod tests {
 
         let mut server =
             WsServerTransport::bind("127.0.0.1:0".parse().unwrap(), srv_id).await.unwrap();
-        let url = format!("ws://{}", server.local_addr());
+        let url = format!("ws://{}", server.local_addr().expect("bind() binds"));
         let mut a = WsTransport::connect(&url, a_id).await.unwrap();
         let mut b = WsTransport::connect(&url, b_id).await.unwrap();
 
@@ -1365,7 +1547,7 @@ mod tests {
     async fn server_gossips_a_room_only_to_its_clients() {
         let (a_id, b_id): (PeerId, PeerId) = ([1u8; 32], [2u8; 32]);
         let mut server = WsServerTransport::bind("127.0.0.1:0".parse().unwrap(), [9u8; 32]).await.unwrap();
-        let url = format!("ws://{}", server.local_addr());
+        let url = format!("ws://{}", server.local_addr().expect("bind() binds"));
         let mut a = WsTransport::connect(&url, a_id).await.unwrap();
         let mut b = WsTransport::connect(&url, b_id).await.unwrap();
         let (room, other): (RoomId, RoomId) = ([7u8; 32], [8u8; 32]);
@@ -1396,7 +1578,7 @@ mod tests {
     #[ignore = "binds a local TCP port; run outside a restricted sandbox"]
     async fn server_counts_the_clients_in_each_room() {
         let mut server = WsServerTransport::bind("127.0.0.1:0".parse().unwrap(), [9u8; 32]).await.unwrap();
-        let url = format!("ws://{}", server.local_addr());
+        let url = format!("ws://{}", server.local_addr().expect("bind() binds"));
         let (room, other): (RoomId, RoomId) = ([7u8; 32], [8u8; 32]);
         let mut a = WsTransport::connect(&url, [1u8; 32]).await.unwrap();
         let mut b = WsTransport::connect(&url, [2u8; 32]).await.unwrap();
@@ -1455,7 +1637,7 @@ mod tests {
         let mut server = WsServerTransport::bind("127.0.0.1:0".parse().unwrap(), [9u8; 32]).await.unwrap();
         let hub = server.presence();
         let mut events = hub.events();
-        let url = format!("ws://{}", server.local_addr());
+        let url = format!("ws://{}", server.local_addr().expect("bind() binds"));
         let (room, other): (RoomId, RoomId) = ([7u8; 32], [8u8; 32]);
         let have = |writer| Outbound { to: Fanout::Gossip, msg: SyncMessage::Have { writer, length: 1 } };
         let mut a = WsTransport::connect(&url, [1u8; 32]).await.unwrap();
@@ -1563,7 +1745,7 @@ mod tests {
         let hub = server.presence();
         hub.set_direct_config(Some(b"ice".to_vec()));
         let mut events = hub.events();
-        let url = format!("ws://{}", server.local_addr());
+        let url = format!("ws://{}", server.local_addr().expect("bind() binds"));
         let (room, other): (RoomId, RoomId) = ([7u8; 32], [8u8; 32]);
         let mut a = WsTransport::connect(&url, [1u8; 32]).await.unwrap();
         let mut b = WsTransport::connect(&url, [2u8; 32]).await.unwrap();
@@ -1702,7 +1884,7 @@ mod tests {
         let server = WsServerTransport::bind_with_admission("127.0.0.1:0".parse().unwrap(), [9u8; 32], std::sync::Arc::new(TokenAdmission))
             .await
             .unwrap();
-        let base = format!("ws://{}", server.local_addr());
+        let base = format!("ws://{}", server.local_addr().expect("bind() binds"));
         assert!(WsTransport::connect(&base, [1u8; 32]).await.is_err(), "no token, no connection");
         assert!(WsTransport::connect(&format!("{base}/?token=stranger"), [1u8; 32]).await.is_err(), "an unknown token is refused");
         assert!(WsTransport::connect(&format!("{base}/?token=reader"), [1u8; 32]).await.is_ok(), "a known token is admitted");
@@ -1717,7 +1899,7 @@ mod tests {
         let mut server = WsServerTransport::bind_with_admission("127.0.0.1:0".parse().unwrap(), [9u8; 32], std::sync::Arc::new(TokenAdmission))
             .await
             .unwrap();
-        let base = format!("ws://{}", server.local_addr());
+        let base = format!("ws://{}", server.local_addr().expect("bind() binds"));
         let (room, closed): (RoomId, RoomId) = ([7u8; 32], [8u8; 32]);
         let mut writer = WsTransport::connect(&format!("{base}/?token=writer"), [1u8; 32]).await.unwrap();
         let mut reader = WsTransport::connect(&format!("{base}/?token=reader"), [2u8; 32]).await.unwrap();

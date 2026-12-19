@@ -1644,3 +1644,44 @@ decide, and the ADR exists for that reason.
 **Not done.** The `iroh` driver's own transport is untouched — a node's peers are
 discovered and dialled, which is a different question. Nothing reports the connection
 state upwards beyond these two accessors; carrying it to an author is the consumer's.
+## ADR-0064 — roomnet: the WS server serves connections, it does not acquire them
+
+**Status:** adopted. Upstream has no WebSocket server at all; this is a decision about a type
+only this port has.
+
+**What:** `WsServerTransport` is split along the one seam that was tangled. `Connections` — a
+cheap cloneable handle over the peer table, the rooms seen, who is present, the presence hub and
+the inbound sender — carries `attach(socket)`, which serves ONE already-upgraded connection as a
+reader and a writer task. `WsServerTransport::new(local_id)` builds a server that binds nothing
+and hands out `connections()`; `bind(addr, local_id)` is unchanged in signature and behaviour
+and is now implemented as `new` plus a four-line accept loop calling `attach`. `local_addr()`
+returns `Option<SocketAddr>` accordingly — `None` for a server that never bound one.
+
+The seam is `Sink<Vec<u8>> + Stream<Item = Vec<u8>>` and deliberately NOT a WebSocket library's
+message type. Frames are bytes on the wire (`[room: 32][from: 32]…`) so nothing is lost by
+saying so, and a `Message`-typed seam would bind every caller to the exact `tungstenite` version
+this crate happens to resolve — a mismatch that surfaces as two identically-named `Message` types
+and an error that reads like nonsense. `ws_bytes` adapts a `tokio-tungstenite` socket for the
+callers that have one, `bind` among them.
+
+Admission (ADR-0056) rides along rather than being left behind on the accept loop:
+`attach_with(socket, Some((admission, grant)))` asks `access` once per room and drops what
+`Access` forbids, exactly as the loop did, and `attach(socket)` is `attach_with(socket, None)`.
+A host that gates its own route wants `None` — it decided who this is at the upgrade, which is
+the whole reason it wanted the route.
+
+**Why:** acquiring a connection and speaking roomnet over one are different jobs with different
+owners. A host that already runs an HTTP server wants the upgrade on a route it controls — same
+port, same authentication, same deployment — and a transport that insists on its own
+`TcpListener` forces that host to proxy itself: a second socket, plus an encode and a decode per
+frame per direction, for nothing. Which library performed the upgrade is not an L1 log
+substrate's business.
+
+**Validation:** all ten existing real-WebSocket server tests pass **untouched** — the two
+admission tests among them, so admission still bites through `attach_with` — which is the
+parity proof that `bind` is the same server it was. A new test attaches a socket built from a
+pair of channels — no listener, no upgrade, no tungstenite — and asserts a frame reaches the
+driver with room and sender intact, and that a `Fanout::Peer` dispatch reaches that connection
+stamped with the server's own id, so an attached socket is a full member of the table rather
+than read-only. It binds nothing, so unlike the rest of the server path it also runs inside a
+restricted sandbox.
