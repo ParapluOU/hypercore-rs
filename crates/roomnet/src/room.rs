@@ -168,6 +168,9 @@ pub struct Room<F: StoreFactory, P: Projection> {
     /// Finalized entries an authority refused.
     refused: BTreeSet<NodeId>,
 
+    /// Writers whose log is another one than we hold: see [`Self::restarted`].
+    restarted: BTreeSet<WriterKey>,
+
     /// Monotone logical activity counter (bumped on every append/ingest). The
     /// driver reads it to time stale-eviction of replicated rooms.
     last_activity: u64,
@@ -231,6 +234,7 @@ where
             authority: None,
             awaiting: Vec::new(),
             refused: BTreeSet::new(),
+            restarted: BTreeSet::new(),
             last_activity: 0,
         };
 
@@ -451,6 +455,9 @@ where
                     {
                         return Err(Error::Hypercore(hypercore::Error::Corrupt));
                     }
+                }
+                if self.remotes.get(&writer).is_some_and(|held| held.head_of_another_log(&head)) {
+                    self.restarted.insert(writer);
                 }
                 if head.length > self.writer_len(writer) {
                     out.push(Outbound {
@@ -731,6 +738,18 @@ where
         self.payloads.get(node).map(Vec::as_slice)
     }
 
+    /// The writers whose log is **another one** than the one held here, by what they
+    /// signed themselves: they lost theirs and began again under the same key, as a
+    /// host does that keeps its rooms in memory.
+    ///
+    /// The two cannot be joined and nothing of the new one is taken in, so a room
+    /// where this names an indexer has stopped: it hears nothing, and what is
+    /// appended to it settles nowhere. What to do is the caller's to say. Usually it
+    /// is to take what is unsettled out of this room, drop it and join it again.
+    pub fn restarted(&self) -> &BTreeSet<WriterKey> {
+        &self.restarted
+    }
+
     /// Drain the finalized mutations produced since the last call (Lane 3). One
     /// entry per finalized mutation — never coalesced.
     pub fn poll_finalized(&mut self) -> Vec<Finalized> {
@@ -884,6 +903,10 @@ where
                 .insert(writer, Replica::new(public, EntryCodec, store));
         }
         let replica = self.remotes.get_mut(&writer).expect("just inserted");
+        if replica.head_of_another_log(head) || replica.block_of_another_log(head, index, bytes, proof) {
+            self.restarted.insert(writer);
+            return Ok(false);
+        }
         if !replica.add_block(head, index, bytes, proof)? {
             return Ok(false);
         }

@@ -1685,3 +1685,24 @@ driver with room and sender intact, and that a `Fanout::Peer` dispatch reaches t
 stamped with the server's own id, so an attached socket is a full member of the table rather
 than read-only. It binds nothing, so unlike the rest of the server path it also runs inside a
 restricted sandbox.
+
+
+## ADR-0065 — roomnet: a writer that lost its log and began again is noticed
+
+**Context.** A host that keeps its rooms in memory begins a room again under the same
+name and the same key when it restarts, or when it let the room go and somebody asks for
+it. A peer that still holds the first log then has another log than its writer signs. If
+the new one is shorter the peer asks for nothing and hears nothing. If it is longer, the
+peer asked for the blocks past its own, each of which verifies against the new head, and
+folded them after the old ones: one state made of two histories. `Replica::add_block`
+found the roots unequal at the end and only withheld the verified head.
+
+**Decision.** `Room::restarted()` names the writers that signed a log which is not the
+one held. A head no longer than what is held is compared with the root of that prefix. A
+longer one is told by the first block past what is held: an inclusion proof of the block
+right after a prefix holds every root of that prefix, so what came with the block already
+is enough. Nothing is added to the wire and nothing of the new log is taken in.
+
+**Consequences.** The room does not repair itself. Its own unsettled entries name entries
+of a log that is gone, so what becomes of them is the application's to say; dropping the
+room and joining it again is what gets the new one.

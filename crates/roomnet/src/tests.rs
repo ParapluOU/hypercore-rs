@@ -771,3 +771,51 @@ fn an_op_that_needs_no_verdict_takes_effect_where_it_stands() {
         assert_eq!(room.awaiting(), [NodeId::new(ck, 1)].as_slice(), "only the PUT is waiting");
     }
 }
+
+/// Everything `from` would send, delivered to `to`, and the answers back, until quiet.
+fn exchange(a: &mut Room<MemStoreFactory, KvProjection>, b: &mut Room<MemStoreFactory, KvProjection>) {
+    let (ka, kb) = (a.local_key(), b.local_key());
+    let mut queue: std::collections::VecDeque<(bool, SyncMessage)> = a.announce().into_iter().map(|out| (true, out.msg)).collect();
+    queue.extend(b.announce().into_iter().map(|out| (false, out.msg)));
+    while let Some((to_b, msg)) = queue.pop_front() {
+        let answered = if to_b { b.on_inbound(ka, msg) } else { a.on_inbound(kb, msg) };
+        queue.extend(answered.unwrap_or_default().into_iter().map(|out| (!to_b, out.msg)));
+    }
+}
+
+/// A host that lost its log and began again is told from one that went on, at every
+/// length of the new log against the one held, and nothing of the new one is folded.
+#[test]
+fn a_writer_that_began_again_is_noticed_and_one_that_went_on_is_not() {
+    let host = || Room::open(RoomConfig::original(seed(1), vec![]), MemStoreFactory, KvProjection::new()).unwrap();
+    let key = seed(1).public().to_bytes();
+    let client = || Room::open(RoomConfig::original(seed(2), vec![key]), MemStoreFactory, KvProjection::new()).unwrap();
+    for held in 1..=9u8 {
+        for again in 1..=20u8 {
+            let mut first = host();
+            for n in 0..held {
+                first.local_append(&put(&[n], b"first")).unwrap();
+            }
+            let mut reader = client();
+            exchange(&mut first, &mut reader);
+            assert_eq!(reader.writer_lengths().get(&key), Some(&u64::from(held)));
+            assert!(reader.restarted().is_empty());
+
+            // It goes on: that is the same log.
+            let mut went_on = first;
+            went_on.local_append(&put(&[held], b"more")).unwrap();
+            exchange(&mut went_on, &mut reader);
+            assert!(reader.restarted().is_empty(), "{held} held");
+            let before = reader.snapshot_live().clone();
+
+            // Another one under the same key.
+            let mut second = host();
+            for n in 0..again {
+                second.local_append(&put(&[n], b"second")).unwrap();
+            }
+            exchange(&mut second, &mut reader);
+            assert_eq!(reader.restarted().iter().collect::<Vec<_>>(), [&key], "{held} held, {again} anew");
+            assert_eq!(reader.snapshot_live(), &before, "{held} held, {again} anew: something of the new log was folded in");
+        }
+    }
+}

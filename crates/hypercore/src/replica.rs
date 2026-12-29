@@ -78,6 +78,35 @@ impl<T, C: Codec<T>, S: Store> Replica<T, C, S> {
         Ok(true)
     }
 
+    /// Whether `head` is of **another log** than the one replicated here: the author
+    /// signed it, and its first blocks are not the ones held.
+    ///
+    /// Only a head no longer than what is held can be told by itself; a longer one is
+    /// told by the proof of the first block past what is held
+    /// ([`Self::block_of_another_log`]).
+    pub fn head_of_another_log(&self, head: &SignedHead) -> bool {
+        head.length <= self.tree.len()
+            && self.tree.prefix_root_hash(head.length) != Some(head.root)
+            && crate::verify_signed_head(&self.public, head)
+    }
+
+    /// Whether the block at `index`, the next one here, is of another log than the
+    /// one replicated: it verifies against `head`, and what stands before it there is
+    /// not what stands before it here.
+    ///
+    /// An inclusion proof of the block right after a prefix holds every root of that
+    /// prefix, as a sibling on the block's way up or as a root of the whole. So the
+    /// proof that comes with the block is enough, and nothing more is asked for.
+    pub fn block_of_another_log(&self, head: &SignedHead, index: u64, enc: &[u8], proof: &Proof) -> bool {
+        index == self.tree.len()
+            && verify_block(&self.public, head, index, enc, proof)
+            && !self
+                .tree
+                .roots()
+                .iter()
+                .all(|root| proof.siblings.iter().chain(&proof.roots).any(|node| node.index == root.index && node.hash == root.hash))
+    }
+
     /// Verify that `new_head` is a genuine **append-only extension** of this
     /// replica's current verified state, using a length-extension
     /// [`UpgradeProof`] — the gate a replica applies *before* fetching a longer
