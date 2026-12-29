@@ -819,3 +819,26 @@ fn a_writer_that_began_again_is_noticed_and_one_that_went_on_is_not() {
         }
     }
 }
+
+/// A peer that was here before and missed something hears of it by asking, and not by
+/// its hello, which was answered long ago.
+#[test]
+fn a_peer_that_came_back_hears_what_it_missed_by_asking() {
+    let key = seed(1).public().to_bytes();
+    let mut host = Room::open(RoomConfig::original(seed(1), vec![]), MemStoreFactory, KvProjection::new()).unwrap();
+    let mut reader = Room::open(RoomConfig::original(seed(2), vec![key]), MemStoreFactory, KvProjection::new()).unwrap();
+    let who = seed(2).public().to_bytes();
+    host.local_append(&put(b"a", b"1")).unwrap();
+    exchange(&mut host, &mut reader);
+    // Written while the reader was away.
+    host.local_append(&put(b"b", b"2")).unwrap();
+
+    let hello: Vec<crate::Outbound> = reader.announce().into_iter().flat_map(|out| host.on_inbound(who, out.msg).unwrap()).collect();
+    assert!(hello.is_empty(), "it was answered before");
+    let answer: Vec<crate::Outbound> = reader.ask().into_iter().flat_map(|out| host.on_inbound(who, out.msg).unwrap()).collect();
+    let wants: Vec<crate::Outbound> = answer.into_iter().flat_map(|out| reader.on_inbound(key, out.msg).unwrap()).collect();
+    for block in wants.into_iter().flat_map(|out| host.on_inbound(who, out.msg).unwrap()).collect::<Vec<_>>() {
+        reader.on_inbound(key, block.msg).unwrap();
+    }
+    assert_eq!(reader.snapshot_live(), host.snapshot_live());
+}

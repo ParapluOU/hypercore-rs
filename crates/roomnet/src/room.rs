@@ -483,6 +483,11 @@ where
                 }
             }
             SyncMessage::Want { writer, start, end } => {
+                // Asked by a peer that came back ([`Room::ask`]) and is not new here,
+                // so nothing above has told it what there is.
+                if end == u64::MAX && out.is_empty() {
+                    out.extend(self.adverts(Fanout::Peer(from)));
+                }
                 if writer == self.local_key {
                     // Our own log: serve from the local hypercore.
                     if let Some(head) = self.local.head().cloned() {
@@ -648,6 +653,16 @@ where
     /// The same advert, addressed to one peer: the answer to that peer's hello.
     pub fn announce_to(&self, peer: PeerId) -> Vec<Outbound> {
         self.adverts(Fanout::Peer(peer))
+    }
+
+    /// Ask the peers what they hold: what to send after a connection was replaced.
+    ///
+    /// A peer that knows this one already answers its hello with nothing, so without
+    /// this it hears what it missed when something changes or at the next keepalive.
+    /// It is a `Want` for everything past this room's own log, which a peer that does
+    /// not know the question has nothing to answer to.
+    pub fn ask(&self) -> Vec<Outbound> {
+        vec![Outbound { msg: SyncMessage::Want { writer: self.local_key, start: self.local.len(), end: u64::MAX }, to: Fanout::Gossip }]
     }
 
     /// What this room would advertise, with no fanout attached: what the driver

@@ -230,6 +230,18 @@ where
         }
     }
 
+    /// Tell the peers what every room holds and ask what they do: for a caller that
+    /// has just replaced its connection ([`Room::ask`](crate::Room::ask)).
+    pub fn greet_again(&mut self) {
+        let ids: Vec<RoomId> = self.server.rooms().map(|(id, _)| *id).collect();
+        for id in ids {
+            self.announce(id);
+            for out in self.server.get(id).map(|room| room.ask()).unwrap_or_default() {
+                self.dispatch(id, out);
+            }
+        }
+    }
+
     /// Advertise a room's head to peers (gossip).
     fn announce(&mut self, room: RoomId) {
         let outs = match self.server.get(room) {

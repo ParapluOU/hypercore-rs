@@ -1706,3 +1706,17 @@ is enough. Nothing is added to the wire and nothing of the new log is taken in.
 **Consequences.** The room does not repair itself. Its own unsettled entries name entries
 of a log that is gone, so what becomes of them is the application's to say; dropping the
 room and joining it again is what gets the new one.
+
+## ADR-0066 — roomnet: a peer that came back asks
+
+**Context.** A peer's first frame is answered with an advert (ADR-0057), and only its
+first. One that replaced its connection after a drop is known already, so it heard what it
+had missed when something next changed or at the next keepalive: seconds, for a document
+somebody is looking at.
+
+**Decision.** `Driver::greet_again()` says each room's head and asks with it: a `Want`
+without an end, for the asker's own log, which a room answers with an advert to that peer.
+Nothing is added to the wire: an older peer finds no block to send and is silent, which is
+what it was before.
+
+**Consequences.** The caller says when, as it is the one that replaced the connection.
